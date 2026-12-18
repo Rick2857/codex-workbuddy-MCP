@@ -1,0 +1,31 @@
+# Local environments and packaging
+.venv*/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage*
+build/
+dist/
+.idea/
+.vscode/
+
+# Credentials, machine-specific setup and WorkBuddy data
+.env*
+*.pem
+*.key
+config.toml
+*.local.toml
+.workbuddy-ai/
+WorkBuddyMCP/
+backups/
+tasks/
+product-snapshots/
+*.db*
+*.sqlite*
+*.log
+*.jsonl
+*.json
+*.bak
+*.zip

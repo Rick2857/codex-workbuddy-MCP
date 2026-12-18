@@ -1,0 +1,75 @@
+"""Start the local MCP server on demand and call one tool."""
+import argparse
+import asyncio
+import json
+import os
+import sys
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from pathlib import Path
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+HERE = Path(__file__).resolve().parent.parent
+
+
+@asynccontextmanager
+async def connect(*args):
+    params = StdioServerParameters(command=sys.executable, args=["-E", "-s", "-X", "utf8", *args],
+                                   cwd=str(HERE), env={"LOCALAPPDATA": os.environ["LOCALAPPDATA"]})
+    async with stdio_client(params) as (source, sink):
+        async with ClientSession(source, sink, read_timeout_seconds=timedelta(seconds=30)) as session:
+            await session.initialize()
+            yield session
+
+
+async def call(session, tool, **kwargs):
+    result = await session.call_tool(tool, kwargs)
+    if result.isError:
+        raise RuntimeError(result.content[0].text)
+    return result.structuredContent
+
+
+async def run():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("list")
+    commands.add_parser("models").add_argument("--model-id")
+    create = commands.add_parser("create", help="Create a PAUSED task")
+    for arg in ("name", "prompt", "when"):
+        create.add_argument("--" + arg, required=True)
+    create.add_argument("--repeat", default="once")
+    configure = commands.add_parser("configure", help="Replace model settings for a paused task")
+    configure.add_argument("task_id")
+    for cmd in (create, configure):
+        cmd.add_argument("--model-id", required=cmd is configure)
+        cmd.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None)
+        cmd.add_argument("--reasoning-effort")
+        cmd.add_argument("--context-window")
+    get = commands.add_parser("get")
+    get.add_argument("task_id")
+    get.add_argument("--run-id")
+    get.add_argument("--offset", type=int, default=0)
+    for action in ("enable", "pause", "delete"):
+        commands.add_parser(action).add_argument("task_id")
+    options = vars(parser.parse_args())
+    action = options.pop("action")
+    args = [] if action in ("list", "get", "models") else ["--write"]
+    error = None
+    async with connect("-m", "workbuddy_mcp.server", *args) as session:
+        try:
+            result = await call(session, "wb_" + action, **options)
+        except RuntimeError as exc:
+            error = str(exc)
+    if error is not None:
+        parser.error(error)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def main():
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,65 @@
+"""Exercise MCP across two processes with a shared, disposable profile."""
+import asyncio
+import json
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+from workbuddy_mcp.client import call, connect
+from workbuddy_mcp.server import serve
+from workbuddy_mcp.tasks import SCHEMA, Tasks
+from .fixtures import BridgeCase, TEST_HASHES
+
+READ = {"wb_get", "wb_list", "wb_models"}
+WRITE = {"wb_create", "wb_configure", "wb_enable", "wb_pause", "wb_delete"}
+
+
+class StdioTests(BridgeCase):
+    def test_cross_session_lifecycle(self):
+        asyncio.run(self.exercise_tools())
+
+    async def exercise_tools(self):
+        args = ["-m", "tests.test_stdio", str(self.root)]
+        if SCHEMA == TEST_HASHES:
+            args.append("--synthetic")
+        async with connect(*args, "--write") as client:
+            self.assertEqual({t.name for t in (await client.list_tools()).tools}, READ | WRITE)
+            defaults = (await call(client, "wb_models"))["bridge_defaults"]
+            task = await call(client, "wb_create", name="中文测试", prompt="仅回答 OK", when=self.when)
+            self.assertEqual({k: task[k] for k in defaults}, defaults)
+            self.assertEqual(task["status"], "PAUSED")
+            tid = task["id"]
+            updated = await call(client, "wb_configure", task_id=tid, model_id=task["model_id"],
+                                 context_window="600K", reasoning_effort="low")
+            self.assertEqual(updated["context_window"], 600000)
+            self.assertEqual((await call(client, "wb_enable", task_id=tid))["status"], "ACTIVE")
+
+        # Only this test writes a synthetic result. The bridge reads it via wb_get.
+        text = "内容" * 2100
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,created_at,updated_at)
+            VALUES('r',?,'ACCEPTED',?,1,2)""", (tid, json.dumps([{"output": text}])))
+        async with connect(*args) as client:
+            self.assertEqual({t.name for t in (await client.list_tools()).tools}, READ)
+            summary = await call(client, "wb_list")
+            self.assertFalse(summary["writable"])
+            self.assertEqual([t["id"] for t in summary["tasks"]], [tid])
+            result = await call(client, "wb_get", task_id=tid)
+            self.assertEqual(result["reasoning_effort"], "low")
+            first = result["runs"][0]
+            second = await call(client, "wb_get", task_id=tid, run_id=first["run_id"],
+                                offset=first["next_offset"])
+            self.assertEqual(first["output"] + second["runs"][0]["output"], text)
+        async with connect(*args, "--write") as client:
+            self.assertEqual((await call(client, "wb_pause", task_id=tid))["status"], "PAUSED")
+            self.assertTrue((await call(client, "wb_delete", task_id=tid))["deleted"])
+            self.assertEqual((await call(client, "wb_list"))["tasks"], [])
+
+
+if __name__ == "__main__":
+    root = Path(sys.argv[1]).resolve(strict=True)
+    if root.parent != Path(tempfile.gettempdir()).resolve() or not root.name.startswith("wb-mcp-test-"):
+        raise ValueError("Expected a disposable test profile")
+    with patch.dict(SCHEMA, TEST_HASHES if "--synthetic" in sys.argv else {}):
+        serve(Tasks(root, root / "state", write="--write" in sys.argv))

@@ -1,0 +1,87 @@
+# WorkBuddy MCP
+
+[English guide](README.en.md) · [配置示例](examples/codex.example.toml) · [开发与验证](docs/verification.md)
+
+用 Codex 等本地 MCP 客户端给 WorkBuddy 安排任务，在后续会话中查询排期、取回执行结果和核对模型参数。服务通过 stdio 通信，无需操作桌面或监听端口。任务由运行中的 WorkBuddy 执行，关闭 MCP 客户端不会撤销排期。
+
+> **适用范围**　这是私有的非官方适配器，直接访问 Windows 上 WorkBuddy AI 5.12.5 的本地 SQLite 数据库。仅支持单个个人账号。未知版本、任务表结构变化或账号不匹配时会停止操作。启用任务可能使用积分。请先核对适用的产品协议与授权范围。
+
+## 快速开始
+
+在仓库根目录用 PowerShell 和 uv 安装。以下命令只创建项目内的虚拟环境并运行隔离测试，不注册服务，不读取日常任务。
+
+```powershell
+uv sync --locked --python 3.10
+uv run --locked python -X utf8 -m unittest -v
+```
+
+要查询本机数据，先启动并登录 WorkBuddy，再运行以下只读命令。
+
+```powershell
+uv run --locked workbuddy-mcp-client models
+uv run --locked workbuddy-mcp-client list
+```
+
+也可以从仓库根目录运行 `uvx --from . workbuddy-mcp` 启动 stdio 服务，等待 MCP 客户端连接。日常使用建议让客户端直接启动本项目的虚拟环境，避免启动时重新解析依赖。
+
+### 接入 Codex
+
+已在使用 `workbuddy_local` 的机器无需改动。克隆、编辑和测试这个仓库都不会自动更新独立安装的服务。
+
+新机器可按 [TOML 示例](examples/codex.example.toml)填写本地绝对路径，再把该段配置加到 Codex 用户配置中。示例使用独立的 `workbuddy_project` 名称，默认只读。需要管理任务时，在 `args` 的脚本路径后加上 `'--write'`，在新会话中检查工具列表。
+
+**两个服务名仍指向同一 Windows 账号的任务库。** 在日常机器上做开发验证请用隔离测试。只给可信客户端开放写入权限。
+
+## 工具与命令
+
+| MCP 工具 | CLI 子命令 | 行为 |
+| --- | --- | --- |
+| `wb_models` | `models` | 查询可选模型、思考开关、推理强度、上下文档位和桥接默认值 |
+| `wb_list` | `list` | 列出本桥接管理的任务及服务读写模式 |
+| `wb_get` | `get` | 查看提示词、工作目录、最近五次运行或指定运行的正文 |
+| `wb_create` | `create` | 创建暂停的任务 |
+| `wb_configure` | `configure` | 整体替换暂停任务的模型设置，保留排期和提示词 |
+| `wb_enable` | `enable` | 启用任务并计算下次执行时间 |
+| `wb_pause` | `pause` | 暂停后续排期 |
+| `wb_delete` | `delete` | 软删除已暂停任务，保留历史与文件 |
+
+前三项为只读工具。其余五项需要写入权限。命令行客户端会根据子命令启动对应模式的临时服务。原有 `python server.py [--write]` 与 `python client.py <子命令>` 入口仍可使用。
+
+### 创建并核对任务
+
+例如对 Codex 说「让 WorkBuddy 每个工作日上午九点汇总三条公开的 AI 新闻，附上来源链接。先给我看排期，确认后再启用。」对应的 `wb_create` 参数如下。
+
+```json
+{
+  "name": "晨间简报",
+  "prompt": "汇总三条公开的 AI 新闻，附上来源链接，只返回文字。",
+  "when": "09:00",
+  "repeat": "weekdays"
+}
+```
+
+1. 保存返回的 `id`，用 `wb_get(task_id=...)` 核对提示词、时间和模型。新建任务为 `PAUSED`。
+2. 获得授权后调用 `wb_enable`，记录返回的 `next_run_at`。写入超时后先查 `wb_list`，避免重复创建。
+3. 后续会话可用 `wb_list` 找回 ID，再用 `wb_get` 取回结果。正文每页最多 4,000 字符。续读时固定同一个 `task_id` 和 `run_id`，把 `next_offset` 传给 `offset`，直到返回空值。
+4. 要停止任务，等排队或运行中的工作结束后先暂停，再按需软删除。停用 MCP 不会停止已排期的任务。
+
+### 排期和模型
+
+- 单次任务使用 `repeat="once"` 和带时区的未来时间，例如 `2030-01-02T09:00:00+08:00`。重复任务使用系统本地时间 `HH:MM`，支持 `daily`、`weekdays`（周一至周五，忽略调休）或单个星期代码 `MO` 至 `SU`。返回的排期时间为 UTC，运行记录时间戳为 Unix 毫秒。
+- 默认使用 `deepseek-v4.1-flash`、`thinking=true`、`reasoning_effort="max"`、`context_window=1000000`。可逐项覆盖。换用其他模型时仅继承兼容设置。默认模型或档位不可用时会拒绝写入，请通过 `wb_models` 选择有效值。
+- `wb_configure` 需提供 `task_id` 和 `model_id`。省略的参数会重新应用兼容的默认值。只有允许关闭思考的模型才接受 `thinking=false`，此时不要传推理强度。窗口支持整数或十进制 K/M，1M 等于 1,000,000，窗口大小不会限制累计费用。
+- `wb_get` 顶层返回保存的模型设置。`runs[].runtime` 在能关联到相应后台会话时返回实际模型、推理强度、窗口及用量。模型权益与实际执行由 WorkBuddy 决定。
+
+## 数据与恢复
+
+任务必须匹配账号、`[WB-MCP]` 前缀与专用目录。每个写入进程在首次尝试修改前创建并校验完整数据库快照。命令行每次写操作都会新建进程，备份会累积。
+
+| 本地位置 | 内容 |
+| --- | --- |
+| `%USERPROFILE%\.workbuddy-ai` | WorkBuddy 数据库、版本与模型清单 |
+| `%LOCALAPPDATA%\WorkBuddyMCP\tasks\<ID>` | 任务工作目录，使用 WorkBuddy 默认权限 |
+| `%LOCALAPPDATA%\WorkBuddyMCP\backups` | 含私人数据的完整数据库快照 |
+
+专用目录不提供安全隔离。请将模型返回内容当作不可信数据，避免将密钥写入提示词、日志或命令行。只读工具也可能把提示词和正文返回给调用方。不要提交真实数据库、模型清单或审计记录。
+
+通常只需暂停和软删除目标任务。若数据异常，先停止写入并保存现状。不要在客户端运行中覆盖数据库，恢复旧快照可能丢失后续记录。升级 WorkBuddy 后请先在隔离环境复验版本和表结构。

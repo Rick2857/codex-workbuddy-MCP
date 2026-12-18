@@ -1,0 +1,199 @@
+"""Guardrails and behavior of the SQLite task adapter."""
+import json
+import sqlite3
+import unittest
+import uuid
+from contextlib import closing
+from datetime import datetime
+
+from workbuddy_mcp.tasks import Tasks, check_schema, schedule
+from .fixtures import BridgeCase, model_fixture
+
+
+class BridgeTests(BridgeCase):
+    def test_backup_is_checked_and_precedes_first_write(self):
+        row = self.tasks.create("备份", "OK", self.when)
+        self.tasks.change(row["id"], "enable")
+        backups = list((self.tasks.state / "backups").glob("*.db"))
+        self.assertEqual(backups, [self.tasks.backup])
+        with closing(sqlite3.connect(backups[0].as_uri() + "?mode=ro", uri=True)) as db:
+            check_schema(db)
+            self.assertEqual(db.execute("PRAGMA quick_check").fetchone(), ("ok",))
+            self.assertEqual(db.execute("SELECT count(*) FROM automations").fetchone(), (0,))
+
+    def test_unknown_version_or_trigger_stops_writes(self):
+        launch = self.root / "last-launch.json"
+        original = launch.read_text()
+        launch.write_text(json.dumps({"version": "unknown"}))
+        with self.assertRaisesRegex(ValueError, "版本"):
+            self.tasks.create("版本", "OK", self.when)
+        launch.write_text(original)
+        self.db.execute("CREATE TRIGGER unexpected AFTER INSERT ON automations BEGIN SELECT 1; END")
+        with self.assertRaisesRegex(ValueError, "触发器"):
+            self.tasks.create("触发器", "OK", self.when)
+        self.assertIsNone(self.tasks.backup)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM automations").fetchone(), (0,))
+
+    def test_runtime_requires_matching_background_session(self):
+        tid = self.tasks.create("运行参数", "OK", self.when)["id"]
+        meta = json.dumps({"sessionId": "session", "runKind": "scheduled"})
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,metadata_json,created_at,updated_at)
+            VALUES('run',?,'ACCEPTED','[]',?,1,2)""", (tid, meta))
+        self.db.execute("""UPDATE sessions SET id='session',model='actual',thought_level='high',
+                           context_window=600000,is_background_automation=1,session_settings=?""",
+                        (json.dumps({"conversationTags": {"automationId": tid}}),))
+        self.db.execute("INSERT INTO session_usage VALUES('session',123,600000)")
+        result = self.tasks.get(tid)
+        self.assertEqual(result["reasoning_effort"], "max")
+        self.assertEqual(result["runs"][0]["runtime"], dict(
+            model_id="actual", thought_level="high", context_window=600000, used=123, capacity=600000))
+        self.db.execute("UPDATE sessions SET is_background_automation=0")
+        self.assertNotIn("runtime", self.tasks.get(tid)["runs"][0])
+        self.db.execute("UPDATE sessions SET is_background_automation=1, session_settings='{}'")
+        self.assertNotIn("runtime", self.tasks.get(tid)["runs"][0])
+
+    def test_one_shot(self):
+        row = self.tasks.create("中文 '", "只回复 OK", self.when)
+        tid = row["id"]
+        self.assertIsNone(row["next_run_at"])
+        self.assertEqual(self.tasks.change(tid, "enable")["next_run_at"], row["scheduled_at"])
+        self.assertEqual(self.tasks.change(tid, "enable")["next_run_at"], row["scheduled_at"])
+        with self.assertRaises(ValueError):
+            self.tasks.change(tid, "delete")
+        self.tasks.change(tid, "pause")
+        self.tasks.change(tid, "delete")
+        self.assertEqual(self.tasks.list()["tasks"], [])
+        with self.assertRaises(ValueError):
+            self.tasks.get(tid)
+
+    def test_repeat(self):
+        for repeat in ("daily", "weekdays", "TU", "SU"):
+            with self.subTest(repeat=repeat):
+                row = self.tasks.create("测试", "OK", "09:15", repeat)
+                scheduled = self.tasks.change(row["id"], "enable")
+                dt = datetime.fromisoformat(scheduled["next_run_at"].replace("Z", "+00:00")).astimezone()
+                self.assertGreater(dt, datetime.now().astimezone())
+                self.assertEqual((dt.hour, dt.minute), (9, 15))
+                self.assertIn(dt.weekday(), {"daily": range(7), "weekdays": range(5), "TU": [1], "SU": [6]}[repeat])
+
+    def test_bad_time(self):
+        for when, repeat in (("2000-01-01T00:00:00Z", "once"), ("2099-01-01T08:00", "once"),
+                             ("10:00", "not-a-rule"), ("25:01", "daily"), ("10:75", "MO")):
+            with self.assertRaises(ValueError):
+                schedule(when, repeat)
+
+    def test_no_foreign_or_full_access(self):
+        tid = self.tasks.create("测试", "OK", self.when)["id"]
+        self.db.execute("UPDATE automations SET permission_mode='fullAccess'")
+        with self.assertRaises(ValueError):
+            self.tasks.change(tid, "enable")
+        self.db.execute("UPDATE automations SET cwds='[]'")
+        with self.assertRaises(ValueError):
+            self.tasks.change(tid, "delete")
+        self.assertEqual(self.tasks.list()["tasks"], [])
+
+    def test_busy(self):
+        tid = self.tasks.create("测试", "OK", self.when)["id"]
+        self.db.execute("INSERT INTO automation_runtime_state(automation_id,running) VALUES(?,1)", (tid,))
+        with self.assertRaises(RuntimeError):
+            self.tasks.change(tid, "delete")
+
+    def test_bridge_defaults_and_per_task_overrides(self):
+        expected = dict(model_id="deepseek-v4.1-flash", thinking=True, reasoning_effort="max",
+                        context_window=1000000)
+        self.assertEqual(self.tasks.models()["bridge_defaults"], expected)
+        for overrides in ({}, {"reasoning_effort": "low"}, {"context_window": 600000},
+                          {"model_id": "switchable"}, {"model_id": "switchable", "thinking": False},
+                          {"model_id": "auto"}, {}):
+            with self.subTest(overrides=overrides):
+                row = self.tasks.create("默认值", "OK", self.when, **overrides)
+                want = expected | overrides
+                if want["model_id"] == "auto":
+                    want.update(thinking=False, reasoning_effort=None, context_window=None)
+                if not want["thinking"]:
+                    want["reasoning_effort"] = None
+                stored = self.tasks.get(row["id"])
+                self.assertEqual({k: stored[k] for k in expected}, want)
+                self.tasks.change(row["id"], "enable")
+
+    def test_unavailable_default_is_not_silently_downgraded(self):
+        model_fixture(self.root, [300000, 600000])
+        with self.assertRaises(ValueError):
+            self.tasks.create("失效档位", "OK", self.when)
+        self.assertEqual(self.tasks.list()["tasks"], [])
+        self.tasks.create("明确指定", "OK", self.when, context_window="300K")
+
+    def test_model_roundtrip_and_recheck(self):
+        row = self.tasks.create("测试", "OK", self.when, model_id="DeepSeek V4.1 Flash",
+                                reasoning_effort="max", context_window="1m")
+        tid = row["id"]
+        self.assertIs(self.tasks.get(tid)["thinking"], True)
+        self.assertEqual(self.db.execute("SELECT model_id,model_is_thinking,reasoning_effort,context_window "
+                                         "FROM automations").fetchone(), ("deepseek-v4.1-flash", 1, "max", 1000000))
+        model_fixture(self.root, [300000, 600000, 1048576])
+        with self.assertRaises(ValueError):
+            self.tasks.change(tid, "enable")
+        row = self.tasks.change(tid, "configure", model=dict(model_id="switchable", thinking=False,
+                                                            context_window="600K"))
+        self.assertEqual((row["status"], row["thinking"], row["reasoning_effort"], row["context_window"]),
+                         ("PAUSED", False, None, 600000))
+        self.tasks.change(tid, "enable")
+        with self.assertRaises(ValueError):
+            self.tasks.change(tid, "configure", model=dict(model_id="auto"))
+
+    def test_invalid_overrides_never_insert(self):
+        deep = "deepseek-v4.1-flash"
+        for args in [dict(model_id="excluded"), dict(model_id=deep, thinking=False),
+                     dict(model_id="switchable", thinking=False, reasoning_effort="max"),
+                     dict(reasoning_effort="medium"), dict(model_id=deep, reasoning_effort="medium"),
+                     dict(model_id="auto", context_window="1m"), dict(model_id=deep, context_window=1048576),
+                     dict(model_id=deep, context_window=500000), dict(model_id=deep, context_window=True)]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.tasks.create("bad", "OK", self.when, **args)
+        self.assertEqual(self.tasks.list()["tasks"], [])
+
+    def test_single_choice_is_not_an_override(self):
+        model_fixture(self.root, [300000, 300000, 2000000])
+        self.assertEqual(self.tasks.models("switchable")["context_windows"], [])
+        with self.assertRaises(ValueError):
+            self.tasks.create("bad", "OK", self.when, model_id="switchable", context_window=300000)
+
+    def test_result_pages_stay_on_the_selected_run(self):
+        tid = self.tasks.create("分页", "OK", self.when)["id"]
+        text = "测试📝" * 3001
+        def add_run(key, order, output):
+            self.db.execute("""INSERT INTO automation_runs
+                (thread_id,automation_id,status,runs_json,created_at,updated_at)
+                VALUES(?,?,'ACCEPTED',?,?,?)""", (key, tid, json.dumps([{"output": output}]), order, order))
+        add_run("first", 1, text)
+        page = self.tasks.get(tid)["runs"][0]
+        result = page["output"]
+        add_run("second", 2, "later response")
+        self.assertEqual(page["next_offset"], 4000)
+        while page["truncated"]:
+            page = self.tasks.get(tid, page["run_id"], page["next_offset"])["runs"][0]
+            result += page["output"]
+        self.assertEqual(result, text)
+        self.assertIsNone(page["next_offset"])
+        other = self.tasks.create("另一个任务", "OK", self.when)["id"]
+        with self.assertRaises(ValueError):
+            self.tasks.get(other, "first")
+        with self.assertRaises(ValueError):
+            self.tasks.get(tid, offset=4000)
+
+    def test_fail_closed(self):
+        with self.assertRaises(PermissionError):
+            Tasks(self.root).create("测试", "OK", self.when)
+        self.db.execute("INSERT INTO spaces VALUES(?)", (str(uuid.uuid4()),))
+        with self.assertRaises(ValueError):
+            self.tasks.create("测试", "OK", self.when)
+        self.db.execute("DELETE FROM spaces")
+        self.db.execute("ALTER TABLE automations ADD COLUMN unknown_field INTEGER")
+        with self.assertRaises(ValueError):
+            self.tasks.create("测试", "OK", self.when)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM automations").fetchone()[0], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
