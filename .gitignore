@@ -25,7 +25,11 @@ product-snapshots/
 *.db*
 *.sqlite*
 *.log
-*.jsonl
-*.json
+
+# Local verification output: prompts and run text, never share
+live-check.json
+run-proof.json
+model-live.json
+model-proof.json
 *.bak
 *.zip

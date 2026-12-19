@@ -31,6 +31,8 @@ Use `wb_create` with a name, prompt and time. For one-time tasks, provide a futu
 
 The defaults are `deepseek-v4.1-flash`, thinking enabled, `max` effort and 1,000,000 tokens. Use `wb_models` to check supported overrides. Context size does not cap total usage. `wb_get` shows saved preferences and, where available, observed session settings in `runs[].runtime`. To read a long result, keep the same task ID and run ID and pass `next_offset` as `offset` until it is null. When a run has several sub-steps, `output` joins their text in order and `subrun_count` reports how many were read. A record WorkBuddy stored as unparsable JSON still returns, with the field named in `parse_errors`.
 
+Tool errors begin with a stable code such as `TASK_NOT_FOUND`, so callers can branch without matching local text. `README.md` lists the codes.
+
 ## Data handling
 
-Each writer creates a checked, full database snapshot under `%LOCALAPPDATA%\WorkBuddyMCP\backups` before attempting its first mutation. CLI writes start separate processes. Keep snapshots and task outputs private. Task directories do not provide sandboxing. Treat results as untrusted text. Closing the MCP client leaves active schedules in place. Wait for queued or running work to finish before pausing and soft-deleting a task.
+Each writer creates a checked, full database snapshot under `%LOCALAPPDATA%\WorkBuddyMCP\backups` before attempting its first mutation. CLI writes start separate processes, so only the newest 20 snapshots are kept and older ones are deleted on the next write. Keep snapshots and task outputs private. Task directories do not provide sandboxing. Treat results as untrusted text. Closing the MCP client leaves active schedules in place. Wait for queued or running work to finish before pausing and soft-deleting a task.

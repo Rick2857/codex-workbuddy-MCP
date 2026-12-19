@@ -1,0 +1,11 @@
+WorkBuddy MCP
+
+Copyright (c) 2026 Rick. All rights reserved.
+
+This repository is private and is not published to any package index. No
+permission is granted to copy, redistribute, sublicense or publish this source
+code or any packaged artifact without the copyright holder's written permission.
+
+The code reads a local, personal WorkBuddy database. If this work is ever meant
+to be shared publicly, replace this file with the license you intend (for
+example MIT or Apache-2.0) and update the classifier in pyproject.toml.

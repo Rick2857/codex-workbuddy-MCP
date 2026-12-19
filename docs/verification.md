@@ -6,15 +6,18 @@
 - `workbuddy_mcp/tasks.py` 管理排期、事务、备份、任务归属和分页回读。
 - `workbuddy_mcp/models.py` 读取模型清单并校验默认值及逐项覆盖。
 - `workbuddy_mcp/client.py` 启动子进程，通过 MCP 调用同一套工具。仓库根目录保留两个旧脚本入口。
+- `workbuddy_mcp/errors.py` 定义稳定错误码，报错文本形如 `CODE: 说明`。
+- `scripts/` 存放可选的本机验证、审计与表结构对比脚本，不进入安装包。
 
 ## 日常检查
 
-使用 Windows、uv 和 Python 3.10。依赖由 `pyproject.toml` 声明，`uv.lock` 固定完整解析结果。`requirements.txt` 供只使用脚本入口的环境安装直接依赖。
+使用 Windows、uv 和 Python 3.10。依赖由 `pyproject.toml` 声明，`uv.lock` 固定完整解析结果。静态检查使用 ruff，配置在 `pyproject.toml`。CI 在 GitHub Actions 中执行与下面相同的命令。
 
 ```powershell
 uv sync --locked --python 3.10
 uv pip check
 uv run --locked python -X utf8 -m unittest -v
+uvx ruff check .
 uv build
 ```
 
@@ -28,10 +31,11 @@ uv build
 
 | 脚本 | 作用与影响 |
 | --- | --- |
-| `verify.py` | 只读检查当前账号，在临时完整数据库副本中写入测试任务并验证清理。需要已登录的本地配置和足够磁盘空间 |
-| `verify.py --live` | **向真实 WorkBuddy 派发一条任务，可能产生费用。** 写入或覆盖 `live-check.json`，结束时尝试暂停并软删除测试任务 |
-| `audit.py` | 根据本地 `live-check.json` 核对运行记录和助手回复，在副本中重放结果并写入 `run-proof.json` |
-| `audit_model.py` | 复核历史定时计算实验，依赖该次的本地 `model-live.json`、请求日志和对应会话，写入 `model-proof.json` |
+| `scripts/verify.py` | 只读检查当前账号，在临时完整数据库副本中写入测试任务并验证清理。需要已登录的本地配置和足够磁盘空间 |
+| `scripts/verify.py --live` | **向真实 WorkBuddy 派发一条任务，可能产生费用。** 写入或覆盖 `live-check.json`，结束时尝试暂停并软删除测试任务 |
+| `scripts/audit.py` | 根据本地 `live-check.json` 核对运行记录和助手回复，在副本中重放结果并写入 `run-proof.json` |
+| `scripts/audit_model.py` | 复核历史定时计算实验，依赖该次的本地 `model-live.json`、请求日志和对应会话，写入 `model-proof.json` |
+| `scripts/schema_diff.py <静态副本>` | 对比备份中的三张任务表 DDL 与本仓库接受的哈希；`--baseline` 可加一份旧副本输出 DDL 差异。WorkBuddy 升级后先用它看清变化，再决定是否更新 `tasks.py` |
 
 真实任务若在清理前异常中断，请用 `list` 查找对应任务，核对 ID 与内容后再处理。两种审计都依赖原始记录。仓库刻意排除了这些私人文件。所有测试与审计都无需修改 Codex 全局注册。
 

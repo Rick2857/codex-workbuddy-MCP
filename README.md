@@ -72,9 +72,15 @@ uv run --locked workbuddy-mcp-client list
 - `wb_configure` 需提供 `task_id` 和 `model_id`。省略的参数会重新应用兼容的默认值。只有允许关闭思考的模型才接受 `thinking=false`，此时不要传推理强度。窗口支持整数或十进制 K/M，1M 等于 1,000,000，窗口大小不会限制累计费用。
 - `wb_get` 顶层返回保存的模型设置。`runs[].runtime` 在能关联到相应后台会话时返回实际模型、推理强度、窗口及用量。模型权益与实际执行由 WorkBuddy 决定。
 
+## 错误码
+
+工具出错时返回的文本形如 `Error executing tool wb_get: TASK_NOT_FOUND: 找不到该桥接任务…`。前缀是稳定错误码，调用方可以据此分支，不必匹配中文描述：
+
+`INVALID_ARGUMENT`、`INVALID_SCHEDULE`、`INVALID_MODEL`、`MODEL_UNKNOWN`、`MODEL_CATALOG_UNAVAILABLE`、`MODEL_CATALOG_AMBIGUOUS`、`MODEL_CATALOG_EMPTY`、`TASK_NOT_FOUND`、`RUN_NOT_FOUND`、`TASK_STATE`、`TASK_BUSY`、`READ_ONLY`、`PROFILE_NOT_FOUND`、`VERSION_UNVERIFIED`、`SCHEMA_UNVERIFIED`、`ACCOUNT_MISMATCH`、`ACCOUNT_AMBIGUOUS`、`BACKUP_FAILED`。
+
 ## 数据与恢复
 
-任务必须匹配账号、`[WB-MCP]` 前缀与专用目录。每个写入进程在首次尝试修改前创建并校验完整数据库快照。命令行每次写操作都会新建进程，备份会累积。
+任务必须匹配账号、`[WB-MCP]` 前缀与专用目录。每个写入进程在首次尝试修改前创建并校验完整数据库快照。命令行每次写操作都会新建进程，因此备份只保留最近 20 份，更早的会在下次写入时删除。
 
 | 本地位置 | 内容 |
 | --- | --- |
