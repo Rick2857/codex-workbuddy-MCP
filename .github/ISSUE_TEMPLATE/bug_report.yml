@@ -1,0 +1,49 @@
+name: Bug report
+description: Something in the bridge does not behave as documented
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do not report security problems here. Read [SECURITY.md](../SECURITY.md)
+        and use a private vulnerability report instead.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Describe the observed and the expected behaviour.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: WorkBuddy version (`version` in `%USERPROFILE%\.workbuddy-ai\last-launch.json`) and the bridge version or commit.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start the server with ...
+        2. Call `wb_get` with ...
+        3. See error ...
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Error text
+      description: Paste the error code and message. Redact task IDs, prompts and any personal data.
+      render: text
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before submitting
+      options:
+        - label: I confirmed the behaviour is caused by this bridge, not by WorkBuddy or the MCP client itself.
+          required: true
+        - label: I removed personal data, prompts, task IDs and credentials from this report.
+          required: true

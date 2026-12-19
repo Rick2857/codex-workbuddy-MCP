@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-19
+
+First public release. The bridge targets WorkBuddy AI 5.12.5 on Windows and refuses to
+operate against any other version or task-table layout.
+
+### Added
+
+- Local stdio MCP server exposing `wb_models`, `wb_list`, `wb_get`, `wb_create`,
+  `wb_configure`, `wb_enable`, `wb_pause` and `wb_delete`. Read tools are the default;
+  creation and changes require `--write`.
+- CLI client (`workbuddy-mcp-client`) that starts a short-lived server per command.
+- Task ownership checks: account, `[WB-MCP] ` name prefix and a dedicated workspace
+  per task.
+- Version, task-table DDL and trigger verification, plus a checked full database
+  snapshot before the first write of every writable process.
+- Model catalog validation with per-task overrides for model, thinking, reasoning
+  effort and context window.
+- Stable error codes (`INVALID_ARGUMENT`, `TASK_NOT_FOUND`, `TASK_BUSY`,
+  `VERSION_UNVERIFIED`, `SCHEMA_UNVERIFIED`, and others) so MCP callers can branch
+  without parsing local text.
+- `scripts/schema_diff.py` to review task-table DDL drift against a static backup,
+  and `scripts/verify.py` for an optional end-to-end check against a database copy.
+- GitHub Actions running the locked test suite and a build on `windows-latest`, and a
+  ruff lint job.
+- MIT license, contribution guide, security policy and code of conduct.
+
+### Changed
+
+- Backups are pruned to the newest 20 snapshots instead of accumulating one per
+  writable process.
+- Result text from several sub-steps is joined in order, and `subrun_count` plus
+  optional `parse_errors` are reported.
+- Verification and audit scripts moved from the repository root to `scripts/`.
+- The CLI passes the default process environment to its child server, and `wb_get`
+  declares `offset` as a strict integer.
+
+### Fixed
+
+- A stored schedule rule without `BYHOUR`/`BYMINUTE` or with a malformed segment now
+  reports a schedule error instead of raising `KeyError`.
+- A rejected create no longer leaves an orphan workspace directory behind.
+- A corrupt `metadata_json`, `runs_json` or `session_settings` degrades that run
+  instead of failing the whole read.
+- A run whose first sub-step has no text no longer hides the reply that follows it.

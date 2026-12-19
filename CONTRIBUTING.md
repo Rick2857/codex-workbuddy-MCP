@@ -1,0 +1,76 @@
+# Contributing to WorkBuddy MCP
+
+Thanks for taking the time to help. This project is a small, security-sensitive adapter
+between an MCP client and a local, personal WorkBuddy database, so the rules below are
+stricter than a typical library.
+
+## Before you start
+
+- Open an issue first for anything beyond a small fix or typo, so the design can be
+  agreed on before code is written.
+- Never include a real `workbuddy.db`, model catalog, `live-check.json`, task ID,
+  prompt text or run output in an issue, pull request or commit. Everything under
+  `%USERPROFILE%\.workbuddy-ai` is private.
+- Security problems must not be reported in public issues. Follow
+  [SECURITY.md](SECURITY.md).
+
+## Development setup
+
+Requires Windows 10 or newer, Python 3.10+ and [uv](https://docs.astral.sh/uv/).
+WorkBuddy AI 5.12.5 must be installed and signed in only for the optional manual
+checks; the default test suite does not need it.
+
+```powershell
+uv sync --locked --python 3.10
+uv pip check
+uv run --locked python -X utf8 -m unittest -v
+uvx ruff check .
+uv build
+```
+
+The test suite builds disposable profiles in the system temp directory and never
+touches the live database. Keep it that way: a test that needs a real installation
+belongs in `scripts/` and must be documented as optional.
+
+To exercise the real schema, point `WB_TEST_SCHEMA_DB` at a **completed static
+backup** (never the running database) and rerun the same suite. Remove the variable
+afterwards.
+
+## Style
+
+- Python 3.10, standard library first, no new runtime dependency without discussion.
+- `ruff` with the configuration in `pyproject.toml` (`E4/E7/E9/F`, 120 columns) must
+  pass.
+- Keep the module boundaries: `server.py` defines tools, `tasks.py` owns database
+  access and transactions, `models.py` owns the catalog, `errors.py` owns codes.
+- User-facing errors raise `BridgeError(code, message)` from `workbuddy_mcp/errors.py`
+  so callers keep a stable code. Do not raise bare `ValueError` for new rejections.
+- Commit messages are English, imperative mood, one concern per commit. Describe the
+  behaviour that changed, not the file list.
+
+## Changing schema assumptions
+
+The bridge refuses to operate when the WorkBuddy version or the task-table DDL does
+not match the hashes in `tasks.py`. That is deliberate; do not loosen it to make a
+local test pass.
+
+1. Capture a static copy of the database from the new version.
+2. Run `python scripts/schema_diff.py <copy> --baseline <old-copy>` and review the DDL
+   diff.
+3. Update `VERSION` and `SCHEMA` only together with a test that keeps failing closed
+   on a mismatched table or an unexpected trigger.
+4. Note the version change in `CHANGELOG.md` and in the README compatibility section.
+
+## Pull requests
+
+- Keep the description focused: what changed, why, and how you verified it.
+- Add or extend tests for behaviour changes; the CI job runs the suite on
+  `windows-latest`.
+- Confirm that no test or fixture writes outside the temporary directory, and that
+  no personal data is included.
+- By contributing you agree that your contribution is licensed under the
+  [MIT license](LICENSE) used by this repository.
+
+## Code of conduct
+
+Participation is covered by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).

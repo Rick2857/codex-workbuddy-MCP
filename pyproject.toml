@@ -3,13 +3,30 @@ name = "workbuddy-mcp"
 version = "0.1.0"
 description = "Local stdio MCP bridge for WorkBuddy AI scheduled tasks on Windows"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
-dependencies = ["mcp==1.30.0", "pydantic==2.14.4"]
+authors = [{ name = "Rick", email = "118002395+Rick2857@users.noreply.github.com" }]
+keywords = ["mcp", "model-context-protocol", "workbuddy", "scheduled-tasks", "windows"]
 classifiers = [
-    "Private :: Do Not Upload",
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
     "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
 ]
+dependencies = ["mcp==1.30.0", "pydantic==2.14.4"]
+
+[project.urls]
+Repository = "https://github.com/Rick2857/workbuddy-mcp"
+Issues = "https://github.com/Rick2857/workbuddy-mcp/issues"
+Changelog = "https://github.com/Rick2857/workbuddy-mcp/blob/main/CHANGELOG.md"
+Security = "https://github.com/Rick2857/workbuddy-mcp/blob/main/SECURITY.md"
 
 [project.scripts]
 workbuddy-mcp = "workbuddy_mcp.server:main"

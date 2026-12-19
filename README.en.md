@@ -1,23 +1,28 @@
 # WorkBuddy MCP
 
-[中文说明](README.md) · [Codex example](examples/codex.example.toml)
+[![checks](https://github.com/Rick2857/workbuddy-mcp/actions/workflows/checks.yml/badge.svg)](https://github.com/Rick2857/workbuddy-mcp/actions/workflows/checks.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
-A private, unofficial stdio server for local WorkBuddy AI 5.12.5 scheduled tasks on Windows. Create a paused task from one MCP session, review its prompt and schedule, enable it, and retrieve the result from a later session. WorkBuddy must be running and signed in to execute tasks. Enabled tasks can spend credits.
+[中文说明](README.md) · [Codex example](examples/codex.example.toml) · [Development and verification](docs/verification.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
-The adapter accesses the local SQLite database directly. It requires one personal account and checks the client version and task table definitions. Review the terms and permissions applicable to your installation before using it.
+An open-source, unofficial stdio server for local WorkBuddy AI 5.12.5 scheduled tasks on Windows. Create a paused task from one MCP session, review its prompt and schedule, enable it, and retrieve the result from a later session. WorkBuddy must be running and signed in to execute tasks. Enabled tasks can spend credits.
+
+> **Scope and disclaimer**
+> This is a third-party adapter. It is not affiliated with, sponsored by or endorsed by WorkBuddy, Tencent or their affiliates. It reads and writes the local SQLite database of WorkBuddy AI 5.12.5 on Windows and supports a single personal account only; an unknown version, a changed task-table layout or a mismatched account is rejected. Enabled tasks can spend credits. Check the product terms and permissions that apply to your installation; the risks to your account, data and spending are yours.
 
 ## Setup
 
-Run these commands in the repository root in PowerShell with uv installed.
+The project is not published to PyPI yet, so use it from source. Run these commands in the repository root in PowerShell with uv installed.
 
 ```powershell
 uv sync --locked --python 3.10
 uv run --locked python -X utf8 -m unittest -v
 ```
 
-The tests use disposable profiles by default. To inspect local data after signing in, use `uv run --locked workbuddy-mcp-client models` and `uv run --locked workbuddy-mcp-client list`.
+The tests use disposable profiles by default. To inspect local data after signing in, use `uv run --locked workbuddy-mcp-client models` and `uv run --locked workbuddy-mcp-client list`. The stdio server can also be started with `uvx --from . workbuddy-mcp`; day-to-day clients should launch the project virtual environment directly so startup does not re-resolve dependencies.
 
-For a new Codex setup, replace the paths in the [sample configuration](examples/codex.example.toml). The example only exposes read tools. Add `'--write'` after the server script path in the argument list to allow changes. Existing installations need no edits. Different server names under the same Windows account still share the same WorkBuddy data.
+For a new Codex setup, replace the paths in the [sample configuration](examples/codex.example.toml) and add the block to your Codex user configuration. The example only exposes read tools. Add `'--write'` after the server script path in the argument list to allow changes, then check the tool list in a new session. Different server names under the same Windows account still share the same WorkBuddy data. Keep write access for trusted clients only.
 
 ## Tools
 
@@ -36,3 +41,15 @@ Tool errors begin with a stable code such as `TASK_NOT_FOUND`, so callers can br
 ## Data handling
 
 Each writer creates a checked, full database snapshot under `%LOCALAPPDATA%\WorkBuddyMCP\backups` before attempting its first mutation. CLI writes start separate processes, so only the newest 20 snapshots are kept and older ones are deleted on the next write. Keep snapshots and task outputs private. Task directories do not provide sandboxing. Treat results as untrusted text. Closing the MCP client leaves active schedules in place. Wait for queued or running work to finish before pausing and soft-deleting a task.
+
+The server is local-only: it opens no port, sends no telemetry and keeps task and database content on this machine; WorkBuddy performs the model calls. After a WorkBuddy upgrade, verify the version and task tables in an isolated environment first; `scripts/schema_diff.py` shows the DDL difference against a static copy.
+
+## Contributing
+
+- Development, test and pull-request rules are in [CONTRIBUTING.md](CONTRIBUTING.md); the community standard is [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- Report security issues privately as described in [SECURITY.md](SECURITY.md), and never include a database, task ID, prompt or credential in a public issue.
+- The project is Windows-only and local-only; changes that add remote access, multiple accounts or SQL forwarding are out of scope.
+
+## License
+
+[MIT](LICENSE).

@@ -11,7 +11,7 @@
 
 ## 日常检查
 
-使用 Windows、uv 和 Python 3.10。依赖由 `pyproject.toml` 声明，`uv.lock` 固定完整解析结果。静态检查使用 ruff，配置在 `pyproject.toml`。CI 在 GitHub Actions 中执行与下面相同的命令。
+贡献流程与提交要求见 `CONTRIBUTING.md`，下面的命令与 CI 一致。使用 Windows、uv 和 Python 3.10。依赖由 `pyproject.toml` 声明，`uv.lock` 固定完整解析结果。静态检查使用 ruff，配置在 `pyproject.toml`。
 
 ```powershell
 uv sync --locked --python 3.10

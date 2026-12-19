@@ -1,14 +1,19 @@
 # WorkBuddy MCP
 
-[English guide](README.en.md) · [配置示例](examples/codex.example.toml) · [开发与验证](docs/verification.md)
+[![checks](https://github.com/Rick2857/workbuddy-mcp/actions/workflows/checks.yml/badge.svg)](https://github.com/Rick2857/workbuddy-mcp/actions/workflows/checks.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+
+[English guide](README.en.md) · [配置示例](examples/codex.example.toml) · [开发与验证](docs/verification.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [更新日志](CHANGELOG.md)
 
 用 Codex 等本地 MCP 客户端给 WorkBuddy 安排任务，在后续会话中查询排期、取回执行结果和核对模型参数。服务通过 stdio 通信，无需操作桌面或监听端口。任务由运行中的 WorkBuddy 执行，关闭 MCP 客户端不会撤销排期。
 
-> **适用范围**　这是私有的非官方适配器，直接访问 Windows 上 WorkBuddy AI 5.12.5 的本地 SQLite 数据库。仅支持单个个人账号。未知版本、任务表结构变化或账号不匹配时会停止操作。启用任务可能使用积分。请先核对适用的产品协议与授权范围。
+> **适用范围与免责声明**
+> 本项目是非官方的第三方适配器，与 WorkBuddy、腾讯及其关联公司没有隶属、赞助或背书关系。它直接读写 Windows 上 WorkBuddy AI 5.12.5 的本地 SQLite 数据库，仅支持单个个人账号；未知版本、任务表结构变化或账号不匹配时会拒绝操作。启用任务可能消耗积分。使用前请自行核对 WorkBuddy 的产品协议与授权范围，账号、数据与费用风险由使用者承担。
 
 ## 快速开始
 
-在仓库根目录用 PowerShell 和 uv 安装。以下命令只创建项目内的虚拟环境并运行隔离测试，不注册服务，不读取日常任务。
+本项目尚未发布到 PyPI，请从源码使用。在仓库根目录用 PowerShell 和 uv 安装。以下命令只创建项目内的虚拟环境并运行隔离测试，不注册服务，不读取日常任务。
 
 ```powershell
 uv sync --locked --python 3.10
@@ -78,6 +83,16 @@ uv run --locked workbuddy-mcp-client list
 
 `INVALID_ARGUMENT`、`INVALID_SCHEDULE`、`INVALID_MODEL`、`MODEL_UNKNOWN`、`MODEL_CATALOG_UNAVAILABLE`、`MODEL_CATALOG_AMBIGUOUS`、`MODEL_CATALOG_EMPTY`、`TASK_NOT_FOUND`、`RUN_NOT_FOUND`、`TASK_STATE`、`TASK_BUSY`、`READ_ONLY`、`PROFILE_NOT_FOUND`、`VERSION_UNVERIFIED`、`SCHEMA_UNVERIFIED`、`ACCOUNT_MISMATCH`、`ACCOUNT_AMBIGUOUS`、`BACKUP_FAILED`。
 
+## 参与贡献
+
+- 开发、测试与提交流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，社区行为规范见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
+- 安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要在公开 issue 里贴数据库、任务 ID、提示词或凭据。
+- 这是只在本机 Windows 上运行的工具：不接受为远程访问、多账号或 SQL 转发所做的改动。
+
+## 许可证
+
+[MIT](LICENSE)。
+
 ## 数据与恢复
 
 任务必须匹配账号、`[WB-MCP]` 前缀与专用目录。每个写入进程在首次尝试修改前创建并校验完整数据库快照。命令行每次写操作都会新建进程，因此备份只保留最近 20 份，更早的会在下次写入时删除。
@@ -88,6 +103,6 @@ uv run --locked workbuddy-mcp-client list
 | `%LOCALAPPDATA%\WorkBuddyMCP\tasks\<ID>` | 任务工作目录，使用 WorkBuddy 默认权限 |
 | `%LOCALAPPDATA%\WorkBuddyMCP\backups` | 含私人数据的完整数据库快照 |
 
-专用目录不提供安全隔离。请将模型返回内容当作不可信数据，避免将密钥写入提示词、日志或命令行。只读工具也可能把提示词和正文返回给调用方。不要提交真实数据库、模型清单或审计记录。
+本服务不联网：不监听端口、不上报遥测、不收集任务或数据库内容，模型推理由 WorkBuddy 自己完成。专用目录不提供安全隔离。请将模型返回内容当作不可信数据，避免将密钥写入提示词、日志或命令行。只读工具也可能把提示词和正文返回给调用方。不要提交真实数据库、模型清单或审计记录。
 
-通常只需暂停和软删除目标任务。若数据异常，先停止写入并保存现状。不要在客户端运行中覆盖数据库，恢复旧快照可能丢失后续记录。升级 WorkBuddy 后请先在隔离环境复验版本和表结构。
+通常只需暂停和软删除目标任务。若数据异常，先停止写入并保存现状。不要在客户端运行中覆盖数据库，恢复旧快照可能丢失后续记录。升级 WorkBuddy 后请先在隔离环境复验版本和表结构，可用 `scripts/schema_diff.py` 对比新版本的表结构差异。
