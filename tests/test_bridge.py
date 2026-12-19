@@ -7,6 +7,7 @@ from contextlib import closing
 from datetime import datetime
 from unittest.mock import patch
 
+from workbuddy_mcp.errors import BridgeError, BusyError, ReadOnlyError
 from workbuddy_mcp.tasks import Tasks, check_schema, schedule
 from .fixtures import BridgeCase, model_fixture
 
@@ -156,6 +157,41 @@ class BridgeTests(BridgeCase):
             page = self.tasks.get(tid, "long", page["next_offset"])["runs"][0]
             text += page["output"]
         self.assertEqual(text, joined)
+
+    def test_error_codes_are_stable(self):
+        tid = self.tasks.create("编码", "OK", self.when)["id"]
+        cases = ((lambda: self.tasks.get(str(uuid.uuid4())), "TASK_NOT_FOUND"),
+                 (lambda: self.tasks.create("x" * 81, "OK", self.when), "INVALID_ARGUMENT"),
+                 (lambda: self.tasks.create("宽度", "OK", self.when, context_window="7k"), "INVALID_MODEL"),
+                 (lambda: self.tasks.get(tid, "missing-run"), "RUN_NOT_FOUND"),
+                 (lambda: self.tasks.get(tid, offset=5), "INVALID_ARGUMENT"),
+                 (lambda: schedule("2000-01-01T00:00:00Z", "once"), "INVALID_SCHEDULE"))
+        for call, code in cases:
+            with self.subTest(code=code), self.assertRaises(BridgeError) as caught:
+                call()
+            self.assertEqual(caught.exception.code, code)
+            self.assertTrue(str(caught.exception).startswith(code + ": "))
+        with self.assertRaises(BusyError) as busy:
+            self.db.execute("INSERT INTO automation_runtime_state(automation_id,running) VALUES(?,1)", (tid,))
+            self.tasks.change(tid, "delete")
+        self.assertEqual(busy.exception.code, "TASK_BUSY")
+        with self.assertRaises(ReadOnlyError) as readonly:
+            Tasks(self.root).create("只读", "OK", self.when)
+        self.assertEqual(readonly.exception.code, "READ_ONLY")
+
+    def test_old_backups_are_pruned(self):
+        directory = self.tasks.state / "backups"
+        directory.mkdir(parents=True)
+        for n in range(25):
+            (directory / f"before-{n:05d}-{uuid.uuid4().hex[:8]}.db").write_bytes(b"")
+        (directory / "keep-me.txt").write_text("not a snapshot", encoding="utf-8")
+        self.tasks.create("修剪", "OK", self.when)
+        names = sorted(path.name for path in directory.glob("before-*.db"))
+        self.assertEqual(len(names), 20)
+        self.assertIn(self.tasks.backup.name, names)
+        for n in range(6):
+            self.assertEqual(list(directory.glob(f"before-{n:05d}-*.db")), [])
+        self.assertTrue((directory / "keep-me.txt").exists())
 
     def test_no_foreign_or_full_access(self):
         tid = self.tasks.create("测试", "OK", self.when)["id"]

@@ -9,7 +9,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+from mcp.client.stdio import get_default_environment, stdio_client
 
 HERE = Path(__file__).resolve().parent.parent
 
@@ -17,7 +17,8 @@ HERE = Path(__file__).resolve().parent.parent
 @asynccontextmanager
 async def connect(*args):
     params = StdioServerParameters(command=sys.executable, args=["-E", "-s", "-X", "utf8", *args],
-                                   cwd=str(HERE), env={"LOCALAPPDATA": os.environ["LOCALAPPDATA"]})
+                                   cwd=str(HERE),
+                                   env={**get_default_environment(), "LOCALAPPDATA": os.environ["LOCALAPPDATA"]})
     async with stdio_client(params) as (source, sink):
         async with ClientSession(source, sink, read_timeout_seconds=timedelta(seconds=30)) as session:
             await session.initialize()

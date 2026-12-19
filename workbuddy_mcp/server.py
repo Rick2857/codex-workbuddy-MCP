@@ -37,7 +37,7 @@ def serve(tasks: Tasks):
         return tasks.list()
 
     @mcp.tool(annotations=read)
-    def wb_get(task_id: str, run_id: str | None = None, offset: int = 0) -> dict[str, Any]:
+    def wb_get(task_id: str, run_id: str | None = None, offset: StrictInt = 0) -> dict[str, Any]:
         """Read a WorkBuddy task, prompt, UTC next occurrence and up to five recent results.
         Top-level model settings are saved preferences. runs[].runtime gives observed session
         settings when WorkBuddy recorded them, even after the task settings have changed.

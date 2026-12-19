@@ -3,6 +3,7 @@ import asyncio
 import json
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -45,6 +46,9 @@ class StdioTests(BridgeCase):
             summary = await call(client, "wb_list")
             self.assertFalse(summary["writable"])
             self.assertEqual([t["id"] for t in summary["tasks"]], [tid])
+            missing = await client.call_tool("wb_get", {"task_id": str(uuid.uuid4())})
+            self.assertTrue(missing.isError)
+            self.assertIn("TASK_NOT_FOUND: ", missing.content[0].text)
             result = await call(client, "wb_get", task_id=tid)
             self.assertEqual(result["reasoning_effort"], "low")
             first = result["runs"][0]

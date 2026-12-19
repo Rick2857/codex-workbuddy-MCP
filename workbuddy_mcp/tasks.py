@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .errors import BridgeError, BusyError, ReadOnlyError
 from .models import TASK_DEFAULTS, catalog, check_stored, resolve
 
 VERSION = "5.12.5"
@@ -23,6 +24,7 @@ STATE = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) 
 PREFIX = "[WB-MCP] "
 DAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 PAGE = 4000
+KEEP_BACKUPS = 20
 RULE_ERROR = "排期规则无法识别，请在 WorkBuddy 中检查该任务的排期"
 
 
@@ -39,10 +41,10 @@ def schedule(when, repeat):
     if repeat == "once":
         dt = datetime.fromisoformat(when.replace("Z", "+00:00"))
         if dt.tzinfo is None or dt.timestamp() * 1000 <= now_ms():
-            raise ValueError("单次任务必须使用含时区的未来 ISO 8601 时间")
+            raise BridgeError("INVALID_SCHEDULE", "单次任务必须使用含时区的未来 ISO 8601 时间")
         return "once", iso(int(dt.timestamp() * 1000)), ""
     if repeat not in ("daily", "weekdays", *DAYS) or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", when):
-        raise ValueError("重复任务使用本地时间 HH:MM 和 daily、weekdays 或 MO 至 SU")
+        raise BridgeError("INVALID_SCHEDULE", "重复任务使用本地时间 HH:MM 和 daily、weekdays 或 MO 至 SU")
     hour, minute = map(int, when.split(":"))
     freq = "DAILY" if repeat == "daily" else "WEEKLY;BYDAY=" + (
         "MO,TU,WE,TH,FR" if repeat == "weekdays" else repeat
@@ -53,14 +55,14 @@ def schedule(when, repeat):
 def parse_rule(rrule):
     """WorkBuddy rewrites the stored rule. Parse it defensively, never with a bare unpack."""
     if not isinstance(rrule, str):
-        raise ValueError(RULE_ERROR)
+        raise BridgeError("INVALID_SCHEDULE", RULE_ERROR)
     fields = {}
     for part in rrule.split(";"):
         if not part.strip():
             continue
         key, separator, value = part.partition("=")
         if not separator or not key.strip() or not value.strip():
-            raise ValueError(RULE_ERROR)
+            raise BridgeError("INVALID_SCHEDULE", RULE_ERROR)
         fields[key.strip().upper()] = value.strip()
     return fields
 
@@ -69,9 +71,9 @@ def rule_numbers(fields):
     try:
         hour, minute = int(fields["BYHOUR"]), int(fields["BYMINUTE"])
     except (KeyError, ValueError):
-        raise ValueError(RULE_ERROR) from None
+        raise BridgeError("INVALID_SCHEDULE", RULE_ERROR) from None
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        raise ValueError(RULE_ERROR)
+        raise BridgeError("INVALID_SCHEDULE", RULE_ERROR)
     return hour, minute
 
 
@@ -79,53 +81,77 @@ def next_time(row):
     if row["schedule_type"] == "once":
         dt = datetime.fromisoformat(row["scheduled_at"].replace("Z", "+00:00"))
         if dt.tzinfo is None or dt.timestamp() * 1000 <= now_ms():
-            raise ValueError("单次任务已过期或时间无效")
+            raise BridgeError("INVALID_SCHEDULE", "单次任务已过期或时间无效")
         return int(dt.timestamp() * 1000)
     # Compute only the first occurrence. WorkBuddy advances the rule after that.
     fields = parse_rule(row["rrule"])
     hour, minute = rule_numbers(fields)
     days = tuple(value.upper() for value in fields.get("BYDAY", ",".join(DAYS)).split(",") if value)
     if not days or any(day not in DAYS for day in days):
-        raise ValueError(RULE_ERROR)
+        raise BridgeError("INVALID_SCHEDULE", RULE_ERROR)
     now = datetime.now()
     start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     for n in range(8):
         candidate = start + timedelta(days=n)
         if candidate > now and DAYS[candidate.weekday()] in days:
             return int(candidate.timestamp() * 1000)
-    raise ValueError("无可执行日期")
+    raise BridgeError("INVALID_SCHEDULE", "无可执行日期")
 
 
 def owner(db):
     ids = db.execute("""SELECT user_id FROM sessions WHERE user_id <> ''
                         UNION SELECT user_id FROM spaces WHERE user_id <> ''""").fetchall()
     if len(ids) != 1:
-        raise ValueError("要求恰好一个 WorkBuddy 账号，无法判断归属")
-    return str(uuid.UUID(ids[0][0]))
+        raise BridgeError("ACCOUNT_AMBIGUOUS", "要求恰好一个 WorkBuddy 账号，无法判断归属")
+    try:
+        return str(uuid.UUID(ids[0][0]))
+    except (TypeError, ValueError):
+        raise BridgeError("ACCOUNT_AMBIGUOUS", "WorkBuddy 账号标识无效，无法判断归属") from None
 
 
 def check_schema(db):
     for table, expected in SCHEMA.items():
         row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
         if not row or hashlib.sha256(row[0].encode()).hexdigest() != expected:
-            raise ValueError(f"表结构与已验证版本不符，已停止操作 {table}")
+            raise BridgeError("SCHEMA_UNVERIFIED", f"表结构与已验证版本不符，已停止操作 {table}")
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name='automations'").fetchone():
-        raise ValueError("任务表存在未知触发器")
+        raise BridgeError("SCHEMA_UNVERIFIED", "任务表存在未知触发器")
 
 
 def snapshot(db, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("xb"):
-        pass
+    try:
+        with destination.open("xb"):
+            pass
+    except FileExistsError:
+        raise BridgeError("BACKUP_FAILED", "备份文件名冲突，已停止写入") from None
     try:
         with closing(sqlite3.connect(destination)) as out:
             db.backup(out)
             if out.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-                raise ValueError("备份校验失败")
+                raise BridgeError("BACKUP_FAILED", "备份校验失败")
             check_schema(out)
     except BaseException:
-        destination.unlink(missing_ok=True)
+        try:
+            destination.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
+
+
+def prune_backups(directory, keep=KEEP_BACKUPS):
+    """Drop older bridge snapshots. Names are ours, so unrelated files and the newest stay."""
+    if keep <= 0:
+        return []
+    removed = []
+    for old in sorted(directory.glob("before-*.db"), key=lambda path: path.name)[:-keep]:
+        try:
+            old.unlink()
+            removed.append(old.name)
+        except OSError:
+            # Another writer may still hold the file; the next write retries.
+            continue
+    return removed
 
 
 def parse_json(raw, default, label, errors):
@@ -146,7 +172,7 @@ def parse_json(raw, default, label, errors):
 def run_history(db, task_id, run_id=None, offset=0):
     """Results are untrusted text. Never follow paths or execute content from them."""
     if offset < 0 or (offset and not run_id):
-        raise ValueError("读取后续正文需要指定 run_id 和非负的 offset")
+        raise BridgeError("INVALID_ARGUMENT", "读取后续正文需要指定 run_id 和非负的 offset")
     rows = db.execute("""SELECT thread_id AS run_id,status,result_success,created_at,updated_at,failure_code,reason_code,
                                 runs_json,metadata_json FROM automation_runs
                          WHERE automation_id=? AND (? IS NULL OR thread_id=?)
@@ -190,7 +216,7 @@ def run_history(db, task_id, run_id=None, offset=0):
             entry["parse_errors"] = errors
         result.append(entry)
     if run_id is not None and not result:
-        raise ValueError("该任务下没有此运行记录")
+        raise BridgeError("RUN_NOT_FOUND", "该任务下没有此运行记录")
     return result
 
 
@@ -205,10 +231,14 @@ class Tasks:
     @contextmanager
     def connect(self, mutate=False):
         if mutate and not self.write:
-            raise PermissionError("只读服务，写入需要在启动时指定 --write")
-        version = json.loads((self.profile / "last-launch.json").read_text("utf-8-sig"))["version"]
+            raise ReadOnlyError("只读服务，写入需要在启动时指定 --write")
+        try:
+            version = json.loads((self.profile / "last-launch.json").read_text("utf-8-sig"))["version"]
+        except (OSError, ValueError, KeyError, TypeError):
+            raise BridgeError("PROFILE_NOT_FOUND",
+                              "未找到可识别的 WorkBuddy 本地配置，请先启动并登录客户端") from None
         if version != VERSION:
-            raise ValueError(f"未验证的 WorkBuddy 版本 {version}")
+            raise BridgeError("VERSION_UNVERIFIED", f"未验证的 WorkBuddy 版本 {version}")
         uri = self.db_path.as_uri() + ("?mode=rw" if mutate else "?mode=ro")
         with closing(sqlite3.connect(uri, uri=True, timeout=3, isolation_level=None)) as db:
             db.row_factory = sqlite3.Row
@@ -220,27 +250,36 @@ class Tasks:
                 target = self.state / "backups" / filename
                 snapshot(db, target)
                 self.backup = target
+                prune_backups(target.parent)
             with db:
                 db.execute("BEGIN IMMEDIATE" if mutate else "BEGIN")
                 check_schema(db)
                 uid = owner(db)
                 profiles = list(self.profile.glob("user-*-personal"))
                 if len(profiles) != 1 or profiles[0].name != f"user-{uid}-personal":
-                    raise ValueError("个人账号目录与数据库不匹配")
+                    raise BridgeError("ACCOUNT_MISMATCH", "个人账号目录与数据库不匹配")
                 yield db, uid
 
     def cwd(self, task_id):
-        return self.state / "tasks" / str(uuid.UUID(task_id))
+        try:
+            return self.state / "tasks" / str(uuid.UUID(task_id))
+        except (TypeError, ValueError):
+            raise BridgeError("INVALID_ARGUMENT", "任务 ID 格式无效") from None
 
     def owned(self, row):
-        return (row["name"].startswith(PREFIX)
-                and json.loads(row["cwds"]) == [str(self.cwd(row["id"]))])
+        if not row["name"].startswith(PREFIX):
+            return False
+        try:
+            cwds = json.loads(row["cwds"])
+            return isinstance(cwds, list) and cwds == [str(self.cwd(row["id"]))]
+        except (TypeError, ValueError, BridgeError):
+            return False
 
     def lookup(self, db, uid, task_id):
         row = db.execute("""SELECT * FROM automations WHERE id=? AND owner_user_id=?
                             AND deleted_at IS NULL""", (task_id, uid)).fetchone()
         if not row or not self.owned(row):
-            raise ValueError("找不到该桥接任务，或名称标识、工作目录已改变")
+            raise BridgeError("TASK_NOT_FOUND", "找不到该桥接任务，或名称标识、工作目录已改变")
         return row
 
     def summary(self, row):
@@ -256,7 +295,7 @@ class Tasks:
             choices = catalog(self.profile)
         if model_id is not None:
             if model_id not in choices:
-                raise ValueError("模型不在当前定时任务清单中")
+                raise BridgeError("MODEL_UNKNOWN", "模型不在当前定时任务清单中")
             return dict(choices[model_id], bridge_defaults=TASK_DEFAULTS.copy())
         return {"models": list(choices.values()), "bridge_defaults": TASK_DEFAULTS.copy()}
 
@@ -275,7 +314,7 @@ class Tasks:
     def create(self, name, prompt, when, repeat="once", model_id=None, thinking=None,
                reasoning_effort=None, context_window=None):
         if not 1 <= len(name.strip()) <= 80 or not 1 <= len(prompt.strip()) <= 8000 or "\0" in name + prompt:
-            raise ValueError("标题须为 1–80 个字符，提示词须为 1–8000 个字符，不能包含空字符")
+            raise BridgeError("INVALID_ARGUMENT", "标题须为 1–80 个字符，提示词须为 1–8000 个字符，不能包含空字符")
         kind, at, rule = schedule(when, repeat)
         model = resolve(self.profile, model_id, thinking, reasoning_effort, context_window)
         task_id = str(uuid.uuid4())
@@ -306,10 +345,10 @@ class Tasks:
 
     def change(self, task_id, action, *, model=None):
         if action not in ("enable", "pause", "delete", "configure"):
-            raise ValueError("不支持的操作")
+            raise BridgeError("INVALID_ARGUMENT", "不支持的操作")
         if action == "configure":
             if not model or not model.get("model_id"):
-                raise ValueError("更换模型需要 model_id")
+                raise BridgeError("INVALID_ARGUMENT", "更换模型需要 model_id")
             settings = resolve(self.profile, **model)
         with self.connect(True) as (db, uid):
             row = self.lookup(db, uid, task_id)
@@ -317,10 +356,10 @@ class Tasks:
                                     UNION SELECT 1 FROM automation_runs WHERE automation_id=?
                                     AND status IN ('QUEUED','IN_PROGRESS')""", (task_id, task_id)).fetchone()
             if running:
-                raise RuntimeError("任务排队或运行中，请稍后操作")
+                raise BusyError("任务排队或运行中，请稍后操作")
             if action == "configure":
                 if row["status"] != "PAUSED":
-                    raise ValueError("更改模型参数前请先暂停任务")
+                    raise BridgeError("TASK_STATE", "更改模型参数前请先暂停任务")
                 db.execute("""UPDATE automations SET model_id=?,model_is_thinking=?,reasoning_effort=?,
                               context_window=?,updated_at=? WHERE id=? AND owner_user_id=? AND deleted_at IS NULL""",
                            (*settings, now_ms(), task_id, uid))
@@ -329,9 +368,9 @@ class Tasks:
                 return self.summary(row)
             if action == "enable" and (row["permission_mode"] != "default" or row["push_to_wechat"]
                                        or row["push_to_wecom_bot"] or not self.cwd(task_id).is_dir()):
-                raise ValueError("任务权限、推送或工作目录已改变，拒绝启用")
+                raise BridgeError("TASK_STATE", "任务权限、推送或工作目录已改变，拒绝启用")
             if action == "delete" and row["status"] != "PAUSED":
-                raise ValueError("请先暂停任务")
+                raise BridgeError("TASK_STATE", "请先暂停任务")
             enabled = action == "enable"
             if enabled:
                 check_stored(self.profile, row)
