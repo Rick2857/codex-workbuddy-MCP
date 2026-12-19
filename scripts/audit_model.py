@@ -4,6 +4,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+import _path  # noqa: F401  (adds the repository root to sys.path)
 from workbuddy_mcp.tasks import Tasks, VERSION, iso, run_history
 
 HERE = Path(__file__).resolve().parent

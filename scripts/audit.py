@@ -7,6 +7,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+import _path  # noqa: F401  (adds the repository root to sys.path)
 from workbuddy_mcp.tasks import STATE, VERSION, Tasks, iso, run_history, snapshot
 from workbuddy_mcp.client import call, connect
 from verify import HERE, require

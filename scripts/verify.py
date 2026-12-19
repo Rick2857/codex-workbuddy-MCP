@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import _path  # noqa: F401  (adds the repository root to sys.path)
 from workbuddy_mcp.client import call, connect
 from workbuddy_mcp.tasks import STATE, VERSION, Tasks, snapshot
 
@@ -129,7 +130,7 @@ async def main(live):
         require({t.name for t in (await client.list_tools()).tools} == {"wb_get", "wb_list", "wb_models"}, "readonly tools")
         require(not (await call(client, "wb_list"))["writable"], "readonly server")
     if live:
-        await verify(tasks, ["server.py", "--write"], True)
+        await verify(tasks, ["scripts/verify.py", "--write"], True)
         return
     STATE.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="isolated-", dir=STATE) as tmp:
@@ -144,7 +145,7 @@ async def main(live):
         (root / "product-snapshots").mkdir()
         (root / "product-snapshots" / "acc-product-config-test.json").write_text(
             json.dumps({k: config[k] for k in ("agents", "models")}), encoding="utf-8")
-        await verify(Tasks(root, root / "state"), ["verify.py", "--serve-copy", str(root)], False)
+        await verify(Tasks(root, root / "state"), ["scripts/verify.py", "--serve-copy", str(root)], False)
         require(len(list((root / "state" / "backups").glob("*.db"))) == 1, "copy backup")
 
 
