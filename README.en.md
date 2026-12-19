@@ -29,7 +29,7 @@ For a new Codex setup, replace the paths in the [sample configuration](examples/
 
 Use `wb_create` with a name, prompt and time. For one-time tasks, provide a future ISO 8601 timestamp with an explicit time zone. For recurring tasks, use local `HH:MM` and `daily`, `weekdays` or a single weekday code from `MO` to `SU`. Check the task with `wb_get` before authorizing `wb_enable`. Keep the task ID and UTC next run time. If a write times out, check `wb_list` before retrying.
 
-The defaults are `deepseek-v4.1-flash`, thinking enabled, `max` effort and 1,000,000 tokens. Use `wb_models` to check supported overrides. Context size does not cap total usage. `wb_get` shows saved preferences and, where available, observed session settings in `runs[].runtime`. To read a long result, keep the same task ID and run ID and pass `next_offset` as `offset` until it is null.
+The defaults are `deepseek-v4.1-flash`, thinking enabled, `max` effort and 1,000,000 tokens. Use `wb_models` to check supported overrides. Context size does not cap total usage. `wb_get` shows saved preferences and, where available, observed session settings in `runs[].runtime`. To read a long result, keep the same task ID and run ID and pass `next_offset` as `offset` until it is null. When a run has several sub-steps, `output` joins their text in order and `subrun_count` reports how many were read. A record WorkBuddy stored as unparsable JSON still returns, with the field named in `parse_errors`.
 
 ## Data handling
 

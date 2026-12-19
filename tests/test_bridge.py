@@ -5,6 +5,7 @@ import unittest
 import uuid
 from contextlib import closing
 from datetime import datetime
+from unittest.mock import patch
 
 from workbuddy_mcp.tasks import Tasks, check_schema, schedule
 from .fixtures import BridgeCase, model_fixture
@@ -82,6 +83,79 @@ class BridgeTests(BridgeCase):
                              ("10:00", "not-a-rule"), ("25:01", "daily"), ("10:75", "MO")):
             with self.assertRaises(ValueError):
                 schedule(when, repeat)
+
+    def test_unparsable_rrule_is_reported_not_raised_as_keyerror(self):
+        tid = self.tasks.create("规则", "OK", self.when)["id"]
+        for rrule in ("FREQ=DAILY;INTERVAL=1", "FREQ=DAILY;BYHOUR=9",
+                      "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;NOVALUE", "FREQ=DAILY;BYHOUR=99;BYMINUTE=0",
+                      "FREQ=WEEKLY;BYDAY=XX;BYHOUR=9;BYMINUTE=0", "FREQ=WEEKLY;BYDAY=MO,XX;BYHOUR=9;BYMINUTE=0",
+                      ""):
+            with self.subTest(rrule=rrule):
+                self.db.execute("UPDATE automations SET status='PAUSED',next_run_at=NULL,"
+                                "schedule_type='recurring',rrule=? WHERE id=?", (rrule, tid))
+                with self.assertRaisesRegex(ValueError, "排期规则"):
+                    self.tasks.change(tid, "enable")
+        self.assertEqual(self.tasks.list()["tasks"][0]["status"], "PAUSED")
+
+    def test_rrule_separator_noise_is_tolerated(self):
+        tid = self.tasks.create("规则噪声", "OK", self.when)["id"]
+        self.db.execute("UPDATE automations SET schedule_type='recurring',rrule=? WHERE id=?",
+                        ("freq=daily;byhour=09;byminute=05;;", tid))
+        row = self.tasks.change(tid, "enable")
+        dt = datetime.fromisoformat(row["next_run_at"].replace("Z", "+00:00")).astimezone()
+        self.assertEqual((dt.hour, dt.minute), (9, 5))
+
+    def test_failed_create_leaves_no_workspace(self):
+        with patch.object(Tasks, "lookup", side_effect=RuntimeError("插入后失败")):
+            with self.assertRaises(RuntimeError):
+                self.tasks.create("孤儿", "OK", self.when)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM automations").fetchone(), (0,))
+        workspaces = self.tasks.state / "tasks"
+        self.assertEqual(list(workspaces.glob("*")) if workspaces.is_dir() else [], [])
+
+    def test_corrupt_json_degrades_instead_of_failing(self):
+        tid = self.tasks.create("损坏记录", "OK", self.when)["id"]
+        self.db.execute("""UPDATE sessions SET id='session',model='actual',thought_level='high',
+                           context_window=600000,is_background_automation=1,session_settings='{not json'""")
+        cases = (("bad-meta", '[{"output":"正文"}]', '{not json', "metadata_json"),
+                 ("bad-runs", '{not json', '{"runKind":"scheduled","sessionId":"session"}', "runs_json"),
+                 ("bad-settings", '[{"output":"正文"}]', '{"sessionId":"session"}', "session_settings"))
+        for key, runs, meta, broken in cases:
+            with self.subTest(key=key):
+                self.db.execute("""INSERT INTO automation_runs
+                    (thread_id,automation_id,status,runs_json,metadata_json,created_at,updated_at)
+                    VALUES(?,?,'ACCEPTED',?,?,1,2)""", (key, tid, runs, meta))
+                entry = self.tasks.get(tid, key)["runs"][0]
+                self.assertEqual(entry["output"], "" if key == "bad-runs" else "正文")
+                self.assertEqual(entry["created_at"], 1)
+                self.assertIn(broken, entry["parse_errors"])
+                self.assertNotIn("runtime", entry)
+
+    def test_every_subrun_output_is_returned(self):
+        tid = self.tasks.create("多步", "OK", self.when)["id"]
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,created_at,updated_at)
+            VALUES('steps',?,'ACCEPTED',?,1,2)""", (tid, json.dumps([
+                {"output": None}, {"output": ""}, {"output": "第一步"}, {"output": "第二步"}])))
+        page = self.tasks.get(tid, "steps")["runs"][0]
+        self.assertEqual(page["subrun_count"], 4)
+        self.assertEqual(page["output"], "第一步\n\n第二步")
+        self.assertFalse(page["truncated"])
+        self.assertIsNone(page["next_offset"])
+
+    def test_paging_spans_all_subrun_output(self):
+        tid = self.tasks.create("多步分页", "OK", self.when)["id"]
+        joined = "A" * 5000 + "\n\n" + "B" * 5000
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,created_at,updated_at)
+            VALUES('long',?,'ACCEPTED',?,1,2)""", (tid, json.dumps([
+                {"output": "A" * 5000}, {"output": "B" * 5000}])))
+        page = self.tasks.get(tid, "long")["runs"][0]
+        text = page["output"]
+        while page["next_offset"] is not None:
+            page = self.tasks.get(tid, "long", page["next_offset"])["runs"][0]
+            text += page["output"]
+        self.assertEqual(text, joined)
 
     def test_no_foreign_or_full_access(self):
         tid = self.tasks.create("测试", "OK", self.when)["id"]

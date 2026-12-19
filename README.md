@@ -62,7 +62,7 @@ uv run --locked workbuddy-mcp-client list
 
 1. 保存返回的 `id`，用 `wb_get(task_id=...)` 核对提示词、时间和模型。新建任务为 `PAUSED`。
 2. 获得授权后调用 `wb_enable`，记录返回的 `next_run_at`。写入超时后先查 `wb_list`，避免重复创建。
-3. 后续会话可用 `wb_list` 找回 ID，再用 `wb_get` 取回结果。正文每页最多 4,000 字符。续读时固定同一个 `task_id` 和 `run_id`，把 `next_offset` 传给 `offset`，直到返回空值。
+3. 后续会话可用 `wb_list` 找回 ID，再用 `wb_get` 取回结果。正文每页最多 4,000 字符。续读时固定同一个 `task_id` 和 `run_id`，把 `next_offset` 传给 `offset`，直到返回空值。一次运行含多个子步骤时，`output` 是各步骤正文按顺序拼接的结果，`subrun_count` 给出步骤数。若 WorkBuddy 把某条记录写成无法解析的 JSON，该次运行仍会返回，并在 `parse_errors` 中列出字段名。
 4. 要停止任务，等排队或运行中的工作结束后先暂停，再按需软删除。停用 MCP 不会停止已排期的任务。
 
 ### 排期和模型

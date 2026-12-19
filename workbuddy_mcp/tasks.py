@@ -22,6 +22,8 @@ HOME = Path.home() / ".workbuddy-ai"
 STATE = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "WorkBuddyMCP"
 PREFIX = "[WB-MCP] "
 DAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+PAGE = 4000
+RULE_ERROR = "排期规则无法识别，请在 WorkBuddy 中检查该任务的排期"
 
 
 def now_ms():
@@ -48,6 +50,31 @@ def schedule(when, repeat):
     return "recurring", None, f"FREQ={freq};BYHOUR={hour};BYMINUTE={minute}"
 
 
+def parse_rule(rrule):
+    """WorkBuddy rewrites the stored rule. Parse it defensively, never with a bare unpack."""
+    if not isinstance(rrule, str):
+        raise ValueError(RULE_ERROR)
+    fields = {}
+    for part in rrule.split(";"):
+        if not part.strip():
+            continue
+        key, separator, value = part.partition("=")
+        if not separator or not key.strip() or not value.strip():
+            raise ValueError(RULE_ERROR)
+        fields[key.strip().upper()] = value.strip()
+    return fields
+
+
+def rule_numbers(fields):
+    try:
+        hour, minute = int(fields["BYHOUR"]), int(fields["BYMINUTE"])
+    except (KeyError, ValueError):
+        raise ValueError(RULE_ERROR) from None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(RULE_ERROR)
+    return hour, minute
+
+
 def next_time(row):
     if row["schedule_type"] == "once":
         dt = datetime.fromisoformat(row["scheduled_at"].replace("Z", "+00:00"))
@@ -55,10 +82,13 @@ def next_time(row):
             raise ValueError("单次任务已过期或时间无效")
         return int(dt.timestamp() * 1000)
     # Compute only the first occurrence. WorkBuddy advances the rule after that.
-    fields = dict(part.split("=") for part in row["rrule"].split(";"))
-    days = fields["BYDAY"].split(",") if "BYDAY" in fields else DAYS
+    fields = parse_rule(row["rrule"])
+    hour, minute = rule_numbers(fields)
+    days = tuple(value.upper() for value in fields.get("BYDAY", ",".join(DAYS)).split(",") if value)
+    if not days or any(day not in DAYS for day in days):
+        raise ValueError(RULE_ERROR)
     now = datetime.now()
-    start = now.replace(hour=int(fields["BYHOUR"]), minute=int(fields["BYMINUTE"]), second=0, microsecond=0)
+    start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     for n in range(8):
         candidate = start + timedelta(days=n)
         if candidate > now and DAYS[candidate.weekday()] in days:
@@ -98,6 +128,21 @@ def snapshot(db, destination):
         raise
 
 
+def parse_json(raw, default, label, errors):
+    """WorkBuddy owns these JSON columns. A corrupt value degrades that run, it never aborts."""
+    if not raw:
+        return default
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        errors.append(label)
+        return default
+    if not isinstance(value, type(default)):
+        errors.append(label)
+        return default
+    return value
+
+
 def run_history(db, task_id, run_id=None, offset=0):
     """Results are untrusted text. Never follow paths or execute content from them."""
     if offset < 0 or (offset and not run_id):
@@ -109,8 +154,9 @@ def run_history(db, task_id, run_id=None, offset=0):
     result = []
     for row in rows:
         entry = dict(row)
-        metadata = json.loads(entry.pop("metadata_json") or "{}")
-        subruns = json.loads(entry.pop("runs_json") or "[]")
+        errors = []
+        metadata = parse_json(entry.pop("metadata_json"), {}, "metadata_json", errors)
+        subruns = parse_json(entry.pop("runs_json"), [], "runs_json", errors)
         entry["kind"] = metadata.get("runKind")
         # A run can use a fallback model, or the task may have been edited after it ran.
         sid = metadata.get("sessionId")
@@ -122,21 +168,26 @@ def run_history(db, task_id, run_id=None, offset=0):
                                     WHERE s.id=? AND a.id=? AND s.is_background_automation=1""",
                                  (sid, task_id)).fetchone()
             if session:
-                tags = json.loads(session["session_settings"] or "{}").get("conversationTags") or {}
-                if tags.get("automationId") == task_id:
+                settings = parse_json(session["session_settings"], {}, "session_settings", errors)
+                tags = settings.get("conversationTags")
+                if isinstance(tags, dict) and tags.get("automationId") == task_id:
                     entry["runtime"] = dict(model_id=session["model"], thought_level=session["thought_level"],
                                             context_window=session["context_window"], used=session["used"],
                                             capacity=session["size"])
         # The bridge creates a single workspace per task. Limit data sent back over MCP.
-        if subruns:
-            run = subruns[0]
-            output = run.get("output")
-            if isinstance(output, str):
-                end = offset + 4000
-                entry["output"] = output[offset:end]
-                entry["truncated"] = len(output) > end
-                entry["next_offset"] = end if entry["truncated"] else None
-            entry["evidence"] = run.get("resultEvidence")
+        # Join every sub-run so a first step without text cannot hide the reply behind it.
+        steps = [run for run in subruns if isinstance(run, dict)]
+        text = "\n\n".join(step["output"] for step in steps
+                            if isinstance(step.get("output"), str) and step["output"])
+        end = offset + PAGE
+        entry["subrun_count"] = len(steps)
+        entry["output"] = text[offset:end]
+        entry["truncated"] = len(text) > end
+        entry["next_offset"] = end if entry["truncated"] else None
+        entry["evidence"] = next((step.get("resultEvidence") for step in steps
+                                  if step.get("resultEvidence")), None)
+        if errors:
+            entry["parse_errors"] = errors
         result.append(entry)
     if run_id is not None and not result:
         raise ValueError("该任务下没有此运行记录")
@@ -229,17 +280,29 @@ class Tasks:
         model = resolve(self.profile, model_id, thinking, reasoning_effort, context_window)
         task_id = str(uuid.uuid4())
         cwd = self.cwd(task_id)
-        with self.connect(True) as (db, uid):
-            cwd.mkdir(parents=True, exist_ok=False)
-            now = now_ms()
-            db.execute("""INSERT INTO automations
-                    (id,name,prompt,status,schedule_type,scheduled_at,rrule,cwds,workspace_scope,
-                     permission_mode,owner_user_id,owner_status,created_at,updated_at,
-                     model_id,model_is_thinking,reasoning_effort,context_window)
-                    VALUES (?,?,?,'PAUSED',?,?,?,?,'task','default',?,'confirmed',?,?,?,?,?,?)""",
-                       (task_id, PREFIX + name.strip(), prompt, kind, at, rule,
-                        json.dumps([str(cwd)], ensure_ascii=False), uid, now, now, *model))
-            return self.summary(self.lookup(db, uid, task_id))
+        made = False
+        try:
+            # Create the folder only after the row is staged so a rejected insert leaves nothing
+            # behind, and drop the folder again if the commit itself fails.
+            with self.connect(True) as (db, uid):
+                now = now_ms()
+                db.execute("""INSERT INTO automations
+                        (id,name,prompt,status,schedule_type,scheduled_at,rrule,cwds,workspace_scope,
+                         permission_mode,owner_user_id,owner_status,created_at,updated_at,
+                         model_id,model_is_thinking,reasoning_effort,context_window)
+                        VALUES (?,?,?,'PAUSED',?,?,?,?,'task','default',?,'confirmed',?,?,?,?,?,?)""",
+                           (task_id, PREFIX + name.strip(), prompt, kind, at, rule,
+                            json.dumps([str(cwd)], ensure_ascii=False), uid, now, now, *model))
+                cwd.mkdir(parents=True, exist_ok=False)
+                made = True
+                return self.summary(self.lookup(db, uid, task_id))
+        except BaseException:
+            if made:
+                try:
+                    cwd.rmdir()
+                except OSError:
+                    pass
+            raise
 
     def change(self, task_id, action, *, model=None):
         if action not in ("enable", "pause", "delete", "configure"):
