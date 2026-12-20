@@ -113,7 +113,7 @@ def check_stored(profile, row):
     if model is None:
         raise BridgeError("INVALID_MODEL", "模型已不在当前定时任务清单中，请重新配置")
     # Non-reasoning models store zero even though they have no thinking control.
-    flag = bool(row["model_is_thinking"])
+    flag: bool | None = bool(row["model_is_thinking"])
     if not flag and not model["supports_thinking"]:
         flag = None
     validate(model, flag, row["reasoning_effort"], row["context_window"])

@@ -180,7 +180,7 @@ def run_history(db, task_id, run_id=None, offset=0):
     result = []
     for row in rows:
         entry = dict(row)
-        errors = []
+        errors: list[str] = []
         metadata = parse_json(entry.pop("metadata_json"), {}, "metadata_json", errors)
         subruns = parse_json(entry.pop("runs_json"), [], "runs_json", errors)
         entry["kind"] = metadata.get("runKind")

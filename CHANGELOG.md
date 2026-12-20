@@ -6,6 +6,14 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- mypy type checking and ruff, pinned in a locked `dev` dependency group and run both
+  locally and in CI.
+- PyPI publishing: the `publish` workflow builds the distributions on a GitHub Release
+  and uploads them with trusted publishing, so no API token is stored in the repository.
+- Installation from PyPI via `uvx workbuddy-mcp` and `uv tool install workbuddy-mcp`.
+
 ## [0.1.0] - 2026-12-19
 
 First public release. The bridge targets WorkBuddy AI 5.12.5 on Windows and refuses to

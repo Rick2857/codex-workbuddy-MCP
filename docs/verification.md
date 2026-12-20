@@ -11,13 +11,14 @@
 
 ## 日常检查
 
-贡献流程与提交要求见 `CONTRIBUTING.md`，下面的命令与 CI 一致。使用 Windows、uv 和 Python 3.10。依赖由 `pyproject.toml` 声明，`uv.lock` 固定完整解析结果。静态检查使用 ruff，配置在 `pyproject.toml`。
+贡献流程与提交要求见 `CONTRIBUTING.md`，下面的命令与 CI 一致。使用 Windows、uv 和 Python 3.10。依赖由 `pyproject.toml` 声明，`uv.lock` 固定完整解析结果；ruff 与 mypy 位于锁定的 `dev` 依赖组。
 
 ```powershell
 uv sync --locked --python 3.10
 uv pip check
 uv run --locked python -X utf8 -m unittest -v
-uvx ruff check .
+uv run --locked ruff check .
+uv run --locked mypy
 uv build
 ```
 

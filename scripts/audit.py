@@ -6,6 +6,7 @@ import tempfile
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import _path  # noqa: F401  (adds the repository root to sys.path)
 from workbuddy_mcp.tasks import STATE, VERSION, Tasks, iso, run_history, snapshot
@@ -37,7 +38,7 @@ async def audit():
             credits = sum(json.loads(usage[0]).values()) if usage and usage[0] else None
             snapshot(db, root / "workbuddy.db")
 
-        events = []
+        events: list[dict[str, Any]] = []
         for path in (tasks.profile / "projects").rglob("*.jsonl"):
             if sid in str(path):
                 events.extend(json.loads(line) for line in path.read_text("utf-8").splitlines() if line.strip())

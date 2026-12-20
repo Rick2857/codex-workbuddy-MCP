@@ -5,6 +5,7 @@ import unittest
 import uuid
 from contextlib import closing
 from datetime import datetime
+from typing import Any
 from unittest.mock import patch
 
 from workbuddy_mcp.errors import BridgeError, BusyError, ReadOnlyError
@@ -188,6 +189,7 @@ class BridgeTests(BridgeCase):
         self.tasks.create("修剪", "OK", self.when)
         names = sorted(path.name for path in directory.glob("before-*.db"))
         self.assertEqual(len(names), 20)
+        assert self.tasks.backup is not None
         self.assertIn(self.tasks.backup.name, names)
         for n in range(6):
             self.assertEqual(list(directory.glob(f"before-{n:05d}-*.db")), [])
@@ -254,11 +256,13 @@ class BridgeTests(BridgeCase):
 
     def test_invalid_overrides_never_insert(self):
         deep = "deepseek-v4.1-flash"
-        for args in [dict(model_id="excluded"), dict(model_id=deep, thinking=False),
-                     dict(model_id="switchable", thinking=False, reasoning_effort="max"),
-                     dict(reasoning_effort="medium"), dict(model_id=deep, reasoning_effort="medium"),
-                     dict(model_id="auto", context_window="1m"), dict(model_id=deep, context_window=1048576),
-                     dict(model_id=deep, context_window=500000), dict(model_id=deep, context_window=True)]:
+        bad: list[dict[str, Any]] = [
+            dict(model_id="excluded"), dict(model_id=deep, thinking=False),
+            dict(model_id="switchable", thinking=False, reasoning_effort="max"),
+            dict(reasoning_effort="medium"), dict(model_id=deep, reasoning_effort="medium"),
+            dict(model_id="auto", context_window="1m"), dict(model_id=deep, context_window=1048576),
+            dict(model_id=deep, context_window=500000), dict(model_id=deep, context_window=True)]
+        for args in bad:
             with self.subTest(args=args), self.assertRaises(ValueError):
                 self.tasks.create("bad", "OK", self.when, **args)
         self.assertEqual(self.tasks.list()["tasks"], [])

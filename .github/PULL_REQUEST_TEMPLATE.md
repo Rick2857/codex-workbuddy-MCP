@@ -11,7 +11,8 @@
 <!-- Commands you ran, tests you added, and anything you checked by hand. -->
 
 - [ ] `uv run --locked python -X utf8 -m unittest -v` passes
-- [ ] `uvx ruff check .` passes
+- [ ] `uv run --locked ruff check .` passes
+- [ ] `uv run --locked mypy` passes
 - [ ] `uv build` succeeds
 - [ ] Tests never touch a live WorkBuddy database
 - [ ] No personal data, task IDs, prompts, credentials or real `workbuddy.db` in this PR

@@ -24,9 +24,13 @@ checks; the default test suite does not need it.
 uv sync --locked --python 3.10
 uv pip check
 uv run --locked python -X utf8 -m unittest -v
-uvx ruff check .
+uv run --locked ruff check .
+uv run --locked mypy
 uv build
 ```
+
+`ruff` and `mypy` come from the locked `dev` dependency group, so the versions match
+between a local checkout and CI.
 
 The test suite builds disposable profiles in the system temp directory and never
 touches the live database. Keep it that way: a test that needs a real installation
@@ -39,8 +43,8 @@ afterwards.
 ## Style
 
 - Python 3.10, standard library first, no new runtime dependency without discussion.
-- `ruff` with the configuration in `pyproject.toml` (`E4/E7/E9/F`, 120 columns) must
-  pass.
+- `ruff` with the configuration in `pyproject.toml` (`E4/E7/E9/F`, 120 columns) and
+  `mypy` with the settings in `pyproject.toml` must both pass.
 - Keep the module boundaries: `server.py` defines tools, `tasks.py` owns database
   access and transactions, `models.py` owns the catalog, `errors.py` owns codes.
 - User-facing errors raise `BridgeError(code, message)` from `workbuddy_mcp/errors.py`
@@ -74,3 +78,16 @@ local test pass.
 ## Code of conduct
 
 Participation is covered by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
+## Releasing
+
+1. Move the entries out of `[Unreleased]` in `CHANGELOG.md` and update `version` in
+   `pyproject.toml`.
+2. Run `uv lock` if any dependency changed, then the full local check list above.
+3. Commit, tag `vX.Y.Z` and publish a GitHub Release.
+4. The `publish` workflow builds the sdist and wheel and uploads them to PyPI through
+   trusted publishing; no token is stored in the repository.
+
+Configure the PyPI trusted publisher before the first release: owner `Rick2857`,
+repository `workbuddy-mcp`, workflow `publish.yml`, environment `pypi`. If that is
+missing, the publish job fails without uploading anything.

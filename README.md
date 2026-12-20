@@ -13,7 +13,14 @@
 
 ## 快速开始
 
-本项目尚未发布到 PyPI，请从源码使用。在仓库根目录用 PowerShell 和 uv 安装。以下命令只创建项目内的虚拟环境并运行隔离测试，不注册服务，不读取日常任务。
+从 PyPI 安装（首个 GitHub Release 发布后可用）：
+
+```powershell
+uvx workbuddy-mcp                 # 直接启动 stdio 服务
+uv tool install workbuddy-mcp     # 安装 workbuddy-mcp 与 workbuddy-mcp-client
+```
+
+发布由 `.github/workflows/publish.yml` 在创建 GitHub Release 时自动构建并上传（PyPI trusted publishing，仓库不保存令牌）。也可以直接从源码使用：在仓库根目录用 PowerShell 和 uv 安装。以下命令只创建项目内的虚拟环境并运行隔离测试，不注册服务，不读取日常任务。
 
 ```powershell
 uv sync --locked --python 3.10

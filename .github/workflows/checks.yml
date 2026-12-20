@@ -28,4 +28,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uvx ruff check .
+        with:
+          enable-cache: true
+      - run: uv sync --locked --python 3.10
+      - run: uv run --locked ruff check .
+      - run: uv run --locked mypy

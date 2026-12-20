@@ -13,7 +13,14 @@ An open-source, unofficial stdio server for local WorkBuddy AI 5.12.5 scheduled 
 
 ## Setup
 
-The project is not published to PyPI yet, so use it from source. Run these commands in the repository root in PowerShell with uv installed.
+Install from PyPI once the first GitHub Release is published:
+
+```powershell
+uvx workbuddy-mcp                 # start the stdio server
+uv tool install workbuddy-mcp     # installs workbuddy-mcp and workbuddy-mcp-client
+```
+
+The publish workflow (`.github/workflows/publish.yml`) builds and uploads the distributions when a GitHub Release is published, using PyPI trusted publishing; the repository stores no token. You can also use the project from source. Run these commands in the repository root in PowerShell with uv installed.
 
 ```powershell
 uv sync --locked --python 3.10
