@@ -9,7 +9,7 @@ from typing import Any
 from unittest.mock import patch
 
 from workbuddy_mcp.errors import BridgeError, BusyError, ReadOnlyError
-from workbuddy_mcp.tasks import Tasks, check_schema, schedule
+from workbuddy_mcp.tasks import VERSION, Tasks, check_schema, schedule
 from .fixtures import BridgeCase, model_fixture
 
 
@@ -288,6 +288,59 @@ class BridgeTests(BridgeCase):
         self.db.execute("INSERT INTO automation_runtime_state(automation_id,running) VALUES(?,1)", (busy,))
         with self.assertRaises(BusyError):
             self.tasks.run_once(busy)
+
+    def test_doctor_reports_readiness(self):
+        report = self.tasks.doctor(deep=True)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["version"], {"expected": VERSION, "actual": VERSION, "ok": True})
+        self.assertTrue(report["schema"]["ok"])
+        self.assertIn("automations", report["schema"]["tables"])
+        self.assertTrue(report["triggers"]["ok"])
+        self.assertTrue(report["account"]["ok"])
+        self.assertEqual(report["account"]["profile_dirs"], 1)
+        self.assertTrue(report["models"]["ok"])
+        self.assertGreater(report["models"]["count"], 0)
+        self.assertTrue(report["database"]["ok"])
+        self.assertEqual(report["database"]["quick_check"], "ok")
+        self.assertEqual(report["backups"]["count"], 0)
+        self.assertEqual(report["tasks"]["owned"], 0)
+
+    def test_doctor_reports_problems_instead_of_raising(self):
+        self.tasks.create("体检", "OK", self.when)
+        (self.root / "last-launch.json").write_text(json.dumps({"version": "9.9.9"}))
+        self.db.execute("ALTER TABLE automations ADD COLUMN extra INTEGER")
+        self.db.execute("CREATE TRIGGER surprise AFTER INSERT ON automations BEGIN SELECT 1; END")
+        self.db.execute("INSERT INTO spaces VALUES(?)", (str(uuid.uuid4()),))
+        report = self.tasks.doctor()
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["version"]["ok"])
+        self.assertEqual(report["version"]["actual"], "9.9.9")
+        self.assertEqual(report["schema"]["tables"]["automations"]["ok"], False)
+        self.assertFalse(report["triggers"]["ok"])
+        self.assertEqual(report["triggers"]["names"], ["surprise"])
+        self.assertFalse(report["account"]["ok"])
+        self.assertTrue(report["database"]["ok"])
+        self.assertIsNone(report["database"]["quick_check"])
+        self.assertTrue(report["models"]["ok"])
+        self.assertEqual(report["tasks"]["owned"], 0)
+
+    def test_list_pages_with_cursor(self):
+        ids = [self.tasks.create(f"分页{n}", "OK", self.when)["id"] for n in range(6)]
+        first = self.tasks.list(limit=2)
+        self.assertEqual(first["count"], 6)
+        self.assertEqual(len(first["tasks"]), 2)
+        seen = [task["id"] for task in first["tasks"]]
+        cursor = first["next_cursor"]
+        while cursor:
+            page = self.tasks.list(limit=2, cursor=cursor)
+            seen += [task["id"] for task in page["tasks"]]
+            cursor = page["next_cursor"]
+        self.assertEqual(sorted(seen), sorted(ids))
+        for kwargs in (dict(limit=0), dict(limit=201)):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(BridgeError, "limit"):
+                self.tasks.list(**kwargs)
+        with self.assertRaisesRegex(BridgeError, "cursor"):
+            self.tasks.list(cursor="not-a-cursor")
 
     def test_no_foreign_or_full_access(self):
         tid = self.tasks.create("测试", "OK", self.when)["id"]

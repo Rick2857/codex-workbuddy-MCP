@@ -7,12 +7,14 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
+from pydantic import AnyUrl
+
 from workbuddy_mcp.client import call, connect
 from workbuddy_mcp.server import serve
 from workbuddy_mcp.tasks import SCHEMA, Tasks
 from .fixtures import BridgeCase, TEST_HASHES
 
-READ = {"wb_get", "wb_list", "wb_models"}
+READ = {"wb_get", "wb_list", "wb_models", "wb_doctor"}
 WRITE = {"wb_create", "wb_configure", "wb_update", "wb_enable", "wb_pause", "wb_delete", "wb_run_once"}
 
 
@@ -25,7 +27,12 @@ class StdioTests(BridgeCase):
         if SCHEMA == TEST_HASHES:
             args.append("--synthetic")
         async with connect(*args, "--write") as client:
-            self.assertEqual({t.name for t in (await client.list_tools()).tools}, READ | WRITE)
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            self.assertEqual(set(tools), READ | WRITE)
+            self.assertFalse(tools["wb_configure"].annotations.destructiveHint)
+            self.assertTrue(tools["wb_run_once"].annotations.destructiveHint)
+            self.assertTrue(tools["wb_doctor"].annotations.readOnlyHint)
+            self.assertIn("runs", tools["wb_get"].outputSchema["properties"])
             defaults = (await call(client, "wb_models"))["bridge_defaults"]
             task = await call(client, "wb_create", name="中文测试", prompt="仅回答 OK", when=self.when)
             self.assertEqual({k: task[k] for k in defaults}, defaults)
@@ -37,6 +44,20 @@ class StdioTests(BridgeCase):
             renamed = await call(client, "wb_update", task_id=tid, prompt="仅回答 OK（更新后）",
                                  when=self.when, repeat="once")
             self.assertEqual(renamed["status"], "PAUSED")
+            resources = {str(item.uri) for item in (await client.list_resources()).resources}
+            self.assertIn("workbuddy://tasks", resources)
+            templates = {item.uriTemplate
+                         for item in (await client.list_resource_templates()).resourceTemplates}
+            self.assertIn("workbuddy://tasks/{task_id}", templates)
+            listed = json.loads((await client.read_resource(AnyUrl("workbuddy://tasks"))).contents[0].text)
+            self.assertTrue(listed["writable"])
+            self.assertIn(tid, [task["id"] for task in listed["tasks"]])
+            detail = json.loads((await client.read_resource(AnyUrl(f"workbuddy://tasks/{tid}"))).contents[0].text)
+            self.assertEqual(detail["prompt"], "仅回答 OK（更新后）")
+            prompt_names = {prompt.name for prompt in (await client.list_prompts()).prompts}
+            self.assertEqual(prompt_names, {"schedule_digest", "review_task"})
+            message = await client.get_prompt("schedule_digest", {"topic": "AI 新闻"})
+            self.assertIn("AI 新闻", message.messages[0].content.text)
             self.assertEqual((await call(client, "wb_enable", task_id=tid))["status"], "ACTIVE")
             self.assertEqual((await call(client, "wb_run_once", task_id=tid))["status"], "ACTIVE")
 
@@ -49,12 +70,15 @@ class StdioTests(BridgeCase):
             self.assertEqual({t.name for t in (await client.list_tools()).tools}, READ)
             summary = await call(client, "wb_list")
             self.assertFalse(summary["writable"])
+            self.assertEqual(summary["count"], 1)
+            self.assertIsNone(summary["next_cursor"])
             self.assertEqual([t["id"] for t in summary["tasks"]], [tid])
+            self.assertTrue((await call(client, "wb_doctor"))["ok"])
             missing = await client.call_tool("wb_get", {"task_id": str(uuid.uuid4())})
             self.assertTrue(missing.isError)
             self.assertIn("TASK_NOT_FOUND: ", missing.content[0].text)
             lean = await call(client, "wb_get", task_id=tid)
-            self.assertNotIn("output", lean["runs"][0])
+            self.assertFalse(lean["runs"][0].get("output"))
             self.assertEqual(lean["runs"][0]["output_chars"], len(text))
             self.assertEqual(lean["prompt"], "仅回答 OK（更新后）")
             result = await call(client, "wb_get", task_id=tid, include_output=True)

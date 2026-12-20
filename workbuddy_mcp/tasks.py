@@ -1,4 +1,5 @@
 """Narrow SQLite adapter for WorkBuddy AI 5.12.5 on a single-user Windows PC."""
+import base64
 import hashlib
 import json
 import os
@@ -159,6 +160,19 @@ def prune_backups(directory, keep=KEEP_BACKUPS):
     return removed
 
 
+def encode_cursor(row):
+    payload = {"created_at": int(row["created_at"]), "id": str(row["id"])}
+    return base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode()
+
+
+def decode_cursor(cursor):
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
+        return int(payload["created_at"]), str(payload["id"])
+    except (TypeError, ValueError, KeyError):
+        raise BridgeError("INVALID_ARGUMENT", "cursor 无效，请使用上一次返回的 next_cursor") from None
+
+
 def parse_json(raw, default, label, errors):
     """WorkBuddy owns these JSON columns. A corrupt value degrades that run, it never aborts."""
     if not raw:
@@ -206,7 +220,8 @@ def run_history(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS, incl
         errors: list[str] = []
         metadata = parse_json(entry.pop("metadata_json"), {}, "metadata_json", errors)
         subruns = parse_json(entry.pop("runs_json"), [], "runs_json", errors)
-        entry["kind"] = metadata.get("runKind")
+        kind = metadata.get("runKind")
+        entry["kind"] = kind if isinstance(kind, str) else None
         # A run can use a fallback model, or the task may have been edited after it ran.
         sid = metadata.get("sessionId")
         if isinstance(sid, str) and sid:
@@ -325,11 +340,99 @@ class Tasks:
             return dict(choices[model_id], bridge_defaults=TASK_DEFAULTS.copy())
         return {"models": list(choices.values()), "bridge_defaults": TASK_DEFAULTS.copy()}
 
-    def list(self):
+    def list(self, limit=50, cursor=None):
+        """One page of bridge tasks. cursor is the opaque next_cursor of the previous page."""
+        if not 1 <= limit <= 200:
+            raise BridgeError("INVALID_ARGUMENT", "limit 必须在 1–200 之间")
+        after = decode_cursor(cursor) if cursor is not None else None
+        base = """SELECT * FROM automations WHERE owner_user_id=? AND deleted_at IS NULL"""
         with self.connect() as (db, uid):
-            rows = db.execute("""SELECT * FROM automations WHERE owner_user_id=?
-                                 AND deleted_at IS NULL ORDER BY created_at DESC""", (uid,))
-            return dict(version=VERSION, writable=self.write, tasks=[self.summary(r) for r in rows if self.owned(r)])
+            if after is None:
+                rows = db.execute(base + " ORDER BY created_at DESC, id DESC LIMIT ?",
+                                  (uid, limit + 1)).fetchall()
+            else:
+                created_at, last_id = after
+                rows = db.execute(base + """ AND (created_at < ? OR (created_at = ? AND id < ?))
+                                             ORDER BY created_at DESC, id DESC LIMIT ?""",
+                                  (uid, created_at, created_at, last_id, limit + 1)).fetchall()
+            page = rows[:limit]
+            next_cursor = encode_cursor(page[-1]) if page and len(rows) > limit else None
+            tasks = [self.summary(row) for row in page if self.owned(row)]
+            count = sum(1 for row in db.execute(base, (uid,)).fetchall() if self.owned(row))
+        return dict(version=VERSION, writable=self.write, tasks=tasks, count=count, next_cursor=next_cursor)
+
+    def doctor(self, deep=False):
+        """Report what the bridge needs instead of raising. Only an unreadable DB is fatal."""
+        report: dict[str, Any] = {
+            "ok": False,
+            "profile": {"path": str(self.profile), "exists": self.profile.is_dir()},
+            "version": {"expected": VERSION, "actual": None, "ok": False},
+            "schema": {"ok": False, "tables": {}},
+            "triggers": {"ok": False, "names": []},
+            "account": {"ok": False, "user_id": None, "profile_dirs": 0},
+            "models": {"ok": False, "count": 0},
+            "tasks": {"owned": 0, "active": 0, "paused": 0},
+            "backups": {"count": 0, "latest": None, "latest_age_seconds": None},
+            "write": self.write,
+            "database": {"ok": False, "quick_check": None},
+        }
+        try:
+            version = json.loads((self.profile / "last-launch.json").read_text("utf-8-sig"))["version"]
+            report["version"]["actual"] = version
+            report["version"]["ok"] = version == VERSION
+        except (OSError, ValueError, KeyError, TypeError):
+            report["version"]["reason"] = "PROFILE_NOT_FOUND"
+        directory = self.state / "backups"
+        files = sorted(directory.glob("before-*.db"), key=lambda path: path.name) if directory.is_dir() else []
+        report["backups"]["count"] = len(files)
+        if files:
+            newest = files[-1]
+            report["backups"]["latest"] = newest.name
+            report["backups"]["latest_age_seconds"] = max(0, int(time.time() - newest.stat().st_mtime))
+        try:
+            report["models"].update(ok=True, count=len(catalog(self.profile)))
+        except BridgeError as error:
+            report["models"]["reason"] = error.code
+        try:
+            with closing(sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True, timeout=3,
+                                     isolation_level=None)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA trusted_schema=OFF")
+                tables = {}
+                for table, expected in SCHEMA.items():
+                    row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                                     (table,)).fetchone()
+                    actual = hashlib.sha256(row[0].encode()).hexdigest() if row and row[0] else None
+                    tables[table] = {"ok": actual == expected, "actual": actual, "expected": expected}
+                report["schema"]["tables"] = tables
+                report["schema"]["ok"] = all(check["ok"] for check in tables.values())
+                trigger_rows = db.execute("""SELECT name FROM sqlite_master WHERE type='trigger'
+                                              AND tbl_name='automations'""").fetchall()
+                report["triggers"]["names"] = [row[0] for row in trigger_rows]
+                report["triggers"]["ok"] = not trigger_rows
+                ids = db.execute("""SELECT user_id FROM sessions WHERE user_id <> ''
+                                    UNION SELECT user_id FROM spaces WHERE user_id <> ''""").fetchall()
+                dirs = list(self.profile.glob("user-*-personal"))
+                report["account"]["profile_dirs"] = len(dirs)
+                uid = str(ids[0][0]) if len(ids) == 1 else None
+                report["account"]["user_id"] = uid
+                report["account"]["ok"] = bool(uid and len(dirs) == 1
+                                               and dirs[0].name == f"user-{uid}-personal")
+                if report["account"]["ok"]:
+                    rows = db.execute("""SELECT * FROM automations WHERE owner_user_id=?
+                                         AND deleted_at IS NULL""", (uid,)).fetchall()
+                    owned = [row for row in rows if self.owned(row)]
+                    report["tasks"] = {"owned": len(owned),
+                                       "active": sum(1 for row in owned if row["status"] == "ACTIVE"),
+                                       "paused": sum(1 for row in owned if row["status"] == "PAUSED")}
+                report["database"]["ok"] = True
+                if deep:
+                    report["database"]["quick_check"] = db.execute("PRAGMA quick_check").fetchone()[0]
+        except (OSError, sqlite3.Error) as error:
+            report["database"]["reason"] = type(error).__name__
+        checks = ("version", "schema", "triggers", "account", "models", "database")
+        report["ok"] = all(report[name]["ok"] for name in checks)
+        return report
 
     def get(self, task_id, run_id=None, offset=0, runs_limit=1, include_output=False,
             page_size=PAGE, include_evidence=True):

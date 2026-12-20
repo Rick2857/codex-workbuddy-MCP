@@ -35,12 +35,14 @@ For a new Codex setup, replace the paths in the [sample configuration](examples/
 
 | Access | Tools | Purpose |
 | --- | --- | --- |
-| Read | `wb_models`, `wb_list`, `wb_get` | Inspect presets, find bridge tasks, and read result summaries on demand |
+| Read | `wb_models`, `wb_list`, `wb_get`, `wb_doctor` | Inspect presets, page through tasks, read result summaries and diagnose refusals |
 | Write | `wb_create`, `wb_configure` | Create a paused task (idempotent via `task_id`) or replace its model preferences |
 | Write | `wb_update`, `wb_enable`, `wb_run_once` | Edit a paused task, start scheduling or ask for one immediate run |
 | Write | `wb_pause`, `wb_delete` | Pause future runs or soft-delete a paused task |
 
 Use `wb_create` with a name, prompt and time. For one-time tasks, provide a future ISO 8601 timestamp with an explicit time zone. For recurring tasks, use local `HH:MM` and `daily`, `weekdays` or a single weekday code from `MO` to `SU`. Check the task with `wb_get` before authorizing `wb_enable`. Keep the task ID and UTC next run time. Passing your own `task_id` UUID makes a timed-out create safe to retry: the same fields return the existing paused task with `idempotent: true`, different fields are rejected.
+
+`wb_list` pages with `limit` (1-200) plus the previous `next_cursor`; `count` is the total number of bridge tasks, not the page size. Read-only resources mirror the data: `workbuddy://tasks`, `workbuddy://tasks/{task_id}` and `workbuddy://tasks/{task_id}/runs/{run_id}` (JSON), and two prompts (`schedule_digest`, `review_task`) draft and review a task. When a call is refused, `wb_doctor` reports the version, schema hashes, triggers, account, model catalog, backup freshness and task counts instead of failing; `deep: true` also runs a read-only `quick_check`.
 
 The defaults are `deepseek-v4.1-flash`, thinking enabled, `max` effort and 1,000,000 tokens. Use `wb_models` to check supported overrides. Context size does not cap total usage. `wb_get` shows saved preferences and, where available, observed session settings in `runs[].runtime`. A plain call returns only the newest run and no text: use `output_chars` to see how much a run holds, then `include_output=true` with `page_size` (400-20000, default 4000) and `runs_limit` (1-5), passing `next_offset` as `offset` until it is null. When a run has several sub-steps, `output` joins their text in order and `subrun_count` reports how many were read. A record WorkBuddy stored as unparsable JSON still returns, with the field named in `parse_errors`.
 

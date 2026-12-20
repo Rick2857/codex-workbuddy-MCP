@@ -36,7 +36,10 @@ async def call(session, tool, **kwargs):
 async def run():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("list")
+    list_cmd = commands.add_parser("list")
+    list_cmd.add_argument("--limit", type=int, default=50)
+    list_cmd.add_argument("--cursor")
+    commands.add_parser("doctor").add_argument("--deep", action="store_true")
     commands.add_parser("models").add_argument("--model-id")
     create = commands.add_parser("create", help="Create a PAUSED task")
     for arg in ("name", "prompt", "when"):
@@ -67,7 +70,7 @@ async def run():
     commands.add_parser("run-once", help="Ask WorkBuddy for one immediate run").add_argument("task_id")
     options = vars(parser.parse_args())
     action = options.pop("action")
-    args = [] if action in ("list", "get", "models") else ["--write"]
+    args = [] if action in ("list", "get", "models", "doctor") else ["--write"]
     error = None
     async with connect("-m", "workbuddy_mcp.server", *args) as session:
         try:

@@ -45,8 +45,9 @@ async def verify(tasks, args, live):
 
     async with connect(*args) as client:
         tools = sorted(t.name for t in (await client.list_tools()).tools)
-        require(tools == ["wb_configure", "wb_create", "wb_delete", "wb_enable", "wb_get",
-                          "wb_list", "wb_models", "wb_pause", "wb_run_once", "wb_update"], "tools/list")
+        require(tools == ["wb_configure", "wb_create", "wb_delete", "wb_doctor", "wb_enable",
+                          "wb_get", "wb_list", "wb_models", "wb_pause", "wb_run_once",
+                          "wb_update"], "tools/list")
         initial = await call(client, "wb_list")
         record("mcp_initialized", version=initial["version"], live=live, tools=tools)
         require(initial["writable"], "not writable")
@@ -127,7 +128,8 @@ async def verify(tasks, args, live):
 async def main(live):
     tasks = Tasks()
     async with connect("server.py") as client:
-        require({t.name for t in (await client.list_tools()).tools} == {"wb_get", "wb_list", "wb_models"}, "readonly tools")
+        require({t.name for t in (await client.list_tools()).tools} == {"wb_doctor", "wb_get", "wb_list",
+                                                                        "wb_models"}, "readonly tools")
         require(not (await call(client, "wb_list"))["writable"], "readonly server")
     if live:
         await verify(tasks, ["scripts/verify.py", "--write"], True)

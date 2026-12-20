@@ -8,6 +8,17 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- `wb_doctor` reports readiness instead of raising: version, task-table schema hashes,
+  triggers, account matching, model catalog, database readability, backup freshness and
+  owned task counts, with an optional deep `quick_check`.
+- Tools publish an `outputSchema` derived from pydantic models, and annotations now match
+  real behaviour: `wb_configure` is no longer marked destructive, and read tools are marked
+  idempotent.
+- Read-only resources expose `workbuddy://tasks`, `workbuddy://tasks/{task_id}` and
+  `workbuddy://tasks/{task_id}/runs/{run_id}`; the `schedule_digest` and `review_task`
+  prompts cover drafting and pre-enable review.
+- `wb_list` paginates with `limit` (1-200) and an opaque `next_cursor`, and reports the
+  total `count`.
 - `wb_update` edits the name, prompt or schedule of a paused task, so changing a task no
   longer needs a delete and a recreate.
 - `wb_get` accepts `runs_limit`, `include_output`, `page_size` and `include_evidence`. A
