@@ -45,6 +45,9 @@ afterwards.
 - Python 3.10, standard library first, no new runtime dependency without discussion.
 - `ruff` with the configuration in `pyproject.toml` (`E4/E7/E9/F`, 120 columns) and
   `mypy` with the settings in `pyproject.toml` must both pass.
+- The `mcp` SDK stays on 1.x: 2.x renames `FastMCP` to `MCPServer` and requires
+  Python 3.11, while this project supports 3.10. Treat that migration as a separate,
+  deliberate change rather than a dependency bump.
 - Keep the module boundaries: `server.py` defines tools, `tasks.py` owns database
   access and transactions, `models.py` owns the catalog, `errors.py` owns codes.
 - User-facing errors raise `BridgeError(code, message)` from `workbuddy_mcp/errors.py`

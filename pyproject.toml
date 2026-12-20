@@ -20,7 +20,10 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
-dependencies = ["mcp==1.30.0", "pydantic==2.14.4"]
+dependencies = [
+    "mcp==1.30.0",  # 1.x is the last SDK line for Python 3.10; 2.x needs 3.11 and renames FastMCP
+    "pydantic==2.14.4",
+]
 
 [project.urls]
 Repository = "https://github.com/Rick2857/workbuddy-mcp"

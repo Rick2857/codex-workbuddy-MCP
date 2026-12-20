@@ -6,6 +6,11 @@ updates:
       interval: "weekly"
     commit-message:
       prefix: "deps"
+    ignore:
+      # mcp 2.x renames FastMCP to MCPServer and requires Python >=3.11, while this
+      # bridge supports 3.10 and runs the 1.x SDK. Track that migration deliberately.
+      - dependency-name: "mcp"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
