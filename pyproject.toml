@@ -20,7 +20,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
-dependencies = ["mcp==1.30.0", "pydantic==2.14.4"]
+dependencies = ["mcp==2.3.0", "pydantic==2.14.4"]
 
 [project.urls]
 Repository = "https://github.com/Rick2857/workbuddy-mcp"
