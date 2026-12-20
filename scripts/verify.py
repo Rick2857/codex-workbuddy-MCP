@@ -46,7 +46,7 @@ async def verify(tasks, args, live):
     async with connect(*args) as client:
         tools = sorted(t.name for t in (await client.list_tools()).tools)
         require(tools == ["wb_configure", "wb_create", "wb_delete", "wb_enable", "wb_get",
-                          "wb_list", "wb_models", "wb_pause"], "tools/list")
+                          "wb_list", "wb_models", "wb_pause", "wb_run_once", "wb_update"], "tools/list")
         initial = await call(client, "wb_list")
         record("mcp_initialized", version=initial["version"], live=live, tools=tools)
         require(initial["writable"], "not writable")
@@ -73,7 +73,7 @@ async def verify(tasks, args, live):
                 limit = time.monotonic() + 600
                 previous = None
                 while time.monotonic() < limit:
-                    runs = (await call(client, "wb_get", task_id=tid))["runs"]
+                    runs = (await call(client, "wb_get", task_id=tid, include_output=True))["runs"]
                     if runs != previous:
                         record("workbuddy_runs", runs=runs)
                         previous = runs

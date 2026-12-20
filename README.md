@@ -50,14 +50,16 @@ uv run --locked workbuddy-mcp-client list
 | --- | --- | --- |
 | `wb_models` | `models` | 查询可选模型、思考开关、推理强度、上下文档位和桥接默认值 |
 | `wb_list` | `list` | 列出本桥接管理的任务及服务读写模式 |
-| `wb_get` | `get` | 查看提示词、工作目录、最近五次运行或指定运行的正文 |
-| `wb_create` | `create` | 创建暂停的任务 |
+| `wb_get` | `get` | 查看提示词、工作目录与最近运行概览；正文按需分页取回 |
+| `wb_create` | `create` | 创建暂停的任务；传 `task_id` 可幂等重试 |
 | `wb_configure` | `configure` | 整体替换暂停任务的模型设置，保留排期和提示词 |
+| `wb_update` | `update` | 修改暂停任务的标题、提示词或排期 |
 | `wb_enable` | `enable` | 启用任务并计算下次执行时间 |
+| `wb_run_once` | `run-once` | 让已启用任务立即执行一次，会消耗积分 |
 | `wb_pause` | `pause` | 暂停后续排期 |
 | `wb_delete` | `delete` | 软删除已暂停任务，保留历史与文件 |
 
-前三项为只读工具。其余五项需要写入权限。命令行客户端会根据子命令启动对应模式的临时服务。原有 `python server.py [--write]` 与 `python client.py <子命令>` 入口仍可使用。
+前三项为只读工具，其余七项需要写入权限。命令行客户端会根据子命令启动对应模式的临时服务。原有 `python server.py [--write]` 与 `python client.py <子命令>` 入口仍可使用。
 
 ### 创建并核对任务
 
@@ -73,15 +75,16 @@ uv run --locked workbuddy-mcp-client list
 ```
 
 1. 保存返回的 `id`，用 `wb_get(task_id=...)` 核对提示词、时间和模型。新建任务为 `PAUSED`。
-2. 获得授权后调用 `wb_enable`，记录返回的 `next_run_at`。写入超时后先查 `wb_list`，避免重复创建。
-3. 后续会话可用 `wb_list` 找回 ID，再用 `wb_get` 取回结果。正文每页最多 4,000 字符。续读时固定同一个 `task_id` 和 `run_id`，把 `next_offset` 传给 `offset`，直到返回空值。一次运行含多个子步骤时，`output` 是各步骤正文按顺序拼接的结果，`subrun_count` 给出步骤数。若 WorkBuddy 把某条记录写成无法解析的 JSON，该次运行仍会返回，并在 `parse_errors` 中列出字段名。
-4. 要停止任务，等排队或运行中的工作结束后先暂停，再按需软删除。停用 MCP 不会停止已排期的任务。
+2. 获得授权后调用 `wb_enable`，记录返回的 `next_run_at`。调用 `wb_create` 时可传入自己的 `task_id`（UUID）：字段完全相同时会返回原任务并带 `idempotent=true`，写入超时后可直接重试，不会重复创建；字段不同则拒绝。
+3. 后续会话可用 `wb_list` 找回 ID，再用 `wb_get` 取回结果。默认只返回最近 1 条运行且不含正文，先用 `output_chars` 判断有多少内容；需要正文时传 `include_output=true`，配合 `page_size`（400–20000，默认 4000）和 `runs_limit`（1–5）取回，续读时固定同一个 `task_id` 和 `run_id`，把 `next_offset` 传给 `offset`，直到返回空值。一次运行含多个子步骤时，`output` 是各步骤正文按顺序拼接的结果，`subrun_count` 给出步骤数。若 WorkBuddy 把某条记录写成无法解析的 JSON，该次运行仍会返回，并在 `parse_errors` 中列出字段名。
+4. 改标题、提示词或排期用 `wb_update`（需先暂停，改排期要同时给 `when` 和 `repeat`），不必删了重建。想马上验证已启用任务，用 `wb_run_once`：它把 `next_run_at` 设为当前时间，由 WorkBuddy 轮询执行，会消耗积分，排期规则不变。
+5. 要停止任务，等排队或运行中的工作结束后先暂停，再按需软删除。停用 MCP 不会停止已排期的任务。
 
 ### 排期和模型
 
 - 单次任务使用 `repeat="once"` 和带时区的未来时间，例如 `2030-01-02T09:00:00+08:00`。重复任务使用系统本地时间 `HH:MM`，支持 `daily`、`weekdays`（周一至周五，忽略调休）或单个星期代码 `MO` 至 `SU`。返回的排期时间为 UTC，运行记录时间戳为 Unix 毫秒。
 - 默认使用 `deepseek-v4.1-flash`、`thinking=true`、`reasoning_effort="max"`、`context_window=1000000`。可逐项覆盖。换用其他模型时仅继承兼容设置。默认模型或档位不可用时会拒绝写入，请通过 `wb_models` 选择有效值。
-- `wb_configure` 需提供 `task_id` 和 `model_id`。省略的参数会重新应用兼容的默认值。只有允许关闭思考的模型才接受 `thinking=false`，此时不要传推理强度。窗口支持整数或十进制 K/M，1M 等于 1,000,000，窗口大小不会限制累计费用。
+- `wb_configure` 需提供 `task_id` 和 `model_id`。省略的参数会重新应用兼容的默认值。只有允许关闭思考的模型才接受 `thinking=false`，此时不要传推理强度。窗口支持整数或十进制 K/M，1M 等于 1,000,000，窗口大小不会限制累计费用。`wb_update` 只改文字和排期，不动模型设置。
 - `wb_get` 顶层返回保存的模型设置。`runs[].runtime` 在能关联到相应后台会话时返回实际模型、推理强度、窗口及用量。模型权益与实际执行由 WorkBuddy 决定。
 
 ## 错误码

@@ -13,7 +13,7 @@ from workbuddy_mcp.tasks import SCHEMA, Tasks
 from .fixtures import BridgeCase, TEST_HASHES
 
 READ = {"wb_get", "wb_list", "wb_models"}
-WRITE = {"wb_create", "wb_configure", "wb_enable", "wb_pause", "wb_delete"}
+WRITE = {"wb_create", "wb_configure", "wb_update", "wb_enable", "wb_pause", "wb_delete", "wb_run_once"}
 
 
 class StdioTests(BridgeCase):
@@ -34,7 +34,11 @@ class StdioTests(BridgeCase):
             updated = await call(client, "wb_configure", task_id=tid, model_id=task["model_id"],
                                  context_window="600K", reasoning_effort="low")
             self.assertEqual(updated["context_window"], 600000)
+            renamed = await call(client, "wb_update", task_id=tid, prompt="仅回答 OK（更新后）",
+                                 when=self.when, repeat="once")
+            self.assertEqual(renamed["status"], "PAUSED")
             self.assertEqual((await call(client, "wb_enable", task_id=tid))["status"], "ACTIVE")
+            self.assertEqual((await call(client, "wb_run_once", task_id=tid))["status"], "ACTIVE")
 
         # Only this test writes a synthetic result. The bridge reads it via wb_get.
         text = "内容" * 2100
@@ -49,11 +53,15 @@ class StdioTests(BridgeCase):
             missing = await client.call_tool("wb_get", {"task_id": str(uuid.uuid4())})
             self.assertTrue(missing.isError)
             self.assertIn("TASK_NOT_FOUND: ", missing.content[0].text)
-            result = await call(client, "wb_get", task_id=tid)
+            lean = await call(client, "wb_get", task_id=tid)
+            self.assertNotIn("output", lean["runs"][0])
+            self.assertEqual(lean["runs"][0]["output_chars"], len(text))
+            self.assertEqual(lean["prompt"], "仅回答 OK（更新后）")
+            result = await call(client, "wb_get", task_id=tid, include_output=True)
             self.assertEqual(result["reasoning_effort"], "low")
             first = result["runs"][0]
             second = await call(client, "wb_get", task_id=tid, run_id=first["run_id"],
-                                offset=first["next_offset"])
+                                offset=first["next_offset"], include_output=True)
             self.assertEqual(first["output"] + second["runs"][0]["output"], text)
         async with connect(*args, "--write") as client:
             self.assertEqual((await call(client, "wb_pause", task_id=tid))["status"], "PAUSED")

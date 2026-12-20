@@ -12,6 +12,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import get_default_environment, stdio_client
 
 HERE = Path(__file__).resolve().parent.parent
+TOOLS = {"run-once": "wb_run_once"}
 
 
 @asynccontextmanager
@@ -41,8 +42,13 @@ async def run():
     for arg in ("name", "prompt", "when"):
         create.add_argument("--" + arg, required=True)
     create.add_argument("--repeat", default="once")
+    create.add_argument("--task-id", help="UUID to make an interrupted create safe to retry")
     configure = commands.add_parser("configure", help="Replace model settings for a paused task")
     configure.add_argument("task_id")
+    update = commands.add_parser("update", help="Change a paused task's name, prompt or schedule")
+    update.add_argument("task_id")
+    for arg in ("name", "prompt", "when", "repeat"):
+        update.add_argument("--" + arg)
     for cmd in (create, configure):
         cmd.add_argument("--model-id", required=cmd is configure)
         cmd.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None)
@@ -52,15 +58,20 @@ async def run():
     get.add_argument("task_id")
     get.add_argument("--run-id")
     get.add_argument("--offset", type=int, default=0)
+    get.add_argument("--runs-limit", type=int, default=1)
+    get.add_argument("--include-output", action=argparse.BooleanOptionalAction, default=False)
+    get.add_argument("--page-size", type=int, default=4000)
+    get.add_argument("--include-evidence", action=argparse.BooleanOptionalAction, default=True)
     for action in ("enable", "pause", "delete"):
         commands.add_parser(action).add_argument("task_id")
+    commands.add_parser("run-once", help="Ask WorkBuddy for one immediate run").add_argument("task_id")
     options = vars(parser.parse_args())
     action = options.pop("action")
     args = [] if action in ("list", "get", "models") else ["--write"]
     error = None
     async with connect("-m", "workbuddy_mcp.server", *args) as session:
         try:
-            result = await call(session, "wb_" + action, **options)
+            result = await call(session, TOOLS.get(action, "wb_" + action), **options)
         except RuntimeError as exc:
             error = str(exc)
     if error is not None:

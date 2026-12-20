@@ -4,7 +4,7 @@ import sqlite3
 import unittest
 import uuid
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import patch
 
@@ -127,7 +127,7 @@ class BridgeTests(BridgeCase):
                 self.db.execute("""INSERT INTO automation_runs
                     (thread_id,automation_id,status,runs_json,metadata_json,created_at,updated_at)
                     VALUES(?,?,'ACCEPTED',?,?,1,2)""", (key, tid, runs, meta))
-                entry = self.tasks.get(tid, key)["runs"][0]
+                entry = self.tasks.get(tid, key, include_output=True)["runs"][0]
                 self.assertEqual(entry["output"], "" if key == "bad-runs" else "正文")
                 self.assertEqual(entry["created_at"], 1)
                 self.assertIn(broken, entry["parse_errors"])
@@ -139,7 +139,7 @@ class BridgeTests(BridgeCase):
             (thread_id,automation_id,status,runs_json,created_at,updated_at)
             VALUES('steps',?,'ACCEPTED',?,1,2)""", (tid, json.dumps([
                 {"output": None}, {"output": ""}, {"output": "第一步"}, {"output": "第二步"}])))
-        page = self.tasks.get(tid, "steps")["runs"][0]
+        page = self.tasks.get(tid, "steps", include_output=True)["runs"][0]
         self.assertEqual(page["subrun_count"], 4)
         self.assertEqual(page["output"], "第一步\n\n第二步")
         self.assertFalse(page["truncated"])
@@ -152,10 +152,10 @@ class BridgeTests(BridgeCase):
             (thread_id,automation_id,status,runs_json,created_at,updated_at)
             VALUES('long',?,'ACCEPTED',?,1,2)""", (tid, json.dumps([
                 {"output": "A" * 5000}, {"output": "B" * 5000}])))
-        page = self.tasks.get(tid, "long")["runs"][0]
+        page = self.tasks.get(tid, "long", include_output=True)["runs"][0]
         text = page["output"]
         while page["next_offset"] is not None:
-            page = self.tasks.get(tid, "long", page["next_offset"])["runs"][0]
+            page = self.tasks.get(tid, "long", page["next_offset"], include_output=True)["runs"][0]
             text += page["output"]
         self.assertEqual(text, joined)
 
@@ -194,6 +194,100 @@ class BridgeTests(BridgeCase):
         for n in range(6):
             self.assertEqual(list(directory.glob(f"before-{n:05d}-*.db")), [])
         self.assertTrue((directory / "keep-me.txt").exists())
+
+    def test_update_changes_text_and_schedule(self):
+        tid = self.tasks.create("旧标题", "旧提示词", self.when)["id"]
+        row = self.tasks.update(tid, name="新标题", prompt="新提示词")
+        self.assertEqual(row["name"], "[WB-MCP] 新标题")
+        self.assertEqual(self.tasks.get(tid)["prompt"], "新提示词")
+        self.assertEqual(row["status"], "PAUSED")
+        self.assertIsNone(row["next_run_at"])
+        updated = self.tasks.update(tid, when="09:15", repeat="weekdays")
+        self.assertEqual(updated["schedule_type"], "recurring")
+        self.assertEqual(updated["rrule"], "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=15")
+        self.assertEqual(self.tasks.change(tid, "enable")["status"], "ACTIVE")
+        with self.assertRaises(BridgeError) as active:
+            self.tasks.update(tid, prompt="运行中不能改")
+        self.assertEqual(active.exception.code, "TASK_STATE")
+        with self.assertRaisesRegex(BridgeError, "至少需要"):
+            self.tasks.update(tid)
+        with self.assertRaisesRegex(BridgeError, "同时提供"):
+            self.tasks.update(tid, when="10:00")
+        with self.assertRaisesRegex(BridgeError, "1–80"):
+            self.tasks.update(tid, name="x" * 81)
+        with self.assertRaises(BridgeError) as missing:
+            self.tasks.update(str(uuid.uuid4()), prompt="不存在")
+        self.assertEqual(missing.exception.code, "TASK_NOT_FOUND")
+
+    def test_get_output_budget(self):
+        tid = self.tasks.create("预算", "OK", self.when)["id"]
+        text = "正文" * 2500
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,created_at,updated_at)
+            VALUES('r1',?,'ACCEPTED',?,1,2)""",
+                        (tid, json.dumps([{"output": text, "resultEvidence": "assistant_output"}])))
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,created_at,updated_at)
+            VALUES('r2',?,'ACCEPTED',?,3,4)""", (tid, json.dumps([{"output": "第二"}])))
+        lean = self.tasks.get(tid)
+        self.assertEqual(len(lean["runs"]), 1)
+        self.assertNotIn("output", lean["runs"][0])
+        self.assertEqual(lean["runs"][0]["output_chars"], 2)
+        self.assertIn("evidence", lean["runs"][0])
+        self.assertIsNone(lean["runs"][0]["evidence"])
+        rich = self.tasks.get(tid, include_output=True, page_size=400, runs_limit=2)
+        self.assertEqual([run["run_id"] for run in rich["runs"]], ["r2", "r1"])
+        self.assertEqual(len(rich["runs"][1]["output"]), 400)
+        self.assertTrue(rich["runs"][1]["truncated"])
+        self.assertEqual(rich["runs"][1]["next_offset"], 400)
+        self.assertEqual(rich["runs"][1]["evidence"], "assistant_output")
+        quiet = self.tasks.get(tid, include_evidence=False, include_output=True)
+        self.assertNotIn("evidence", quiet["runs"][0])
+        for kwargs, message in ((dict(runs_limit=0), "runs_limit"), (dict(runs_limit=6), "runs_limit"),
+                                (dict(page_size=100), "page_size"), (dict(page_size=20001), "page_size")):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(BridgeError, message):
+                self.tasks.get(tid, **kwargs)
+        with self.assertRaisesRegex(BridgeError, "include_output"):
+            self.tasks.get(tid, "r1", 400)
+
+    def test_create_is_idempotent_with_task_id(self):
+        fixed = str(uuid.uuid4())
+        first = self.tasks.create("幂等", "OK", self.when, task_id=fixed)
+        self.assertEqual(first["id"], fixed)
+        self.assertNotIn("idempotent", first)
+        again = self.tasks.create("幂等", "OK", self.when, task_id=fixed)
+        self.assertTrue(again["idempotent"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM automations").fetchone(), (1,))
+        with self.assertRaisesRegex(BridgeError, "不同"):
+            self.tasks.create("幂等", "改了", self.when, task_id=fixed)
+        with self.assertRaisesRegex(BridgeError, "UUID"):
+            self.tasks.create("幂等", "OK", self.when, task_id="not-a-uuid")
+        self.tasks.change(fixed, "delete")
+        with self.assertRaisesRegex(BridgeError, "占用"):
+            self.tasks.create("幂等", "OK", self.when, task_id=fixed)
+
+    def test_run_once_makes_task_due_without_touching_schedule(self):
+        row = self.tasks.create("立即", "OK", "09:15", "daily")
+        tid = row["id"]
+        active = self.tasks.change(tid, "enable")
+        before = datetime.fromisoformat(active["next_run_at"].replace("Z", "+00:00"))
+        self.assertGreater(before, datetime.now(timezone.utc))
+        due = self.tasks.run_once(tid)
+        self.assertEqual(due["status"], "ACTIVE")
+        self.assertEqual(due["rrule"], row["rrule"])
+        now = datetime.now(timezone.utc)
+        after = datetime.fromisoformat(due["next_run_at"].replace("Z", "+00:00"))
+        self.assertLess(abs((after - now).total_seconds()), 30)
+        self.assertLess(after, before)
+        paused = self.tasks.create("暂停", "OK", self.when)["id"]
+        with self.assertRaises(BridgeError) as state:
+            self.tasks.run_once(paused)
+        self.assertEqual(state.exception.code, "TASK_STATE")
+        busy = self.tasks.create("忙", "OK", self.when)["id"]
+        self.tasks.change(busy, "enable")
+        self.db.execute("INSERT INTO automation_runtime_state(automation_id,running) VALUES(?,1)", (busy,))
+        with self.assertRaises(BusyError):
+            self.tasks.run_once(busy)
 
     def test_no_foreign_or_full_access(self):
         tid = self.tasks.create("测试", "OK", self.when)["id"]
@@ -281,12 +375,12 @@ class BridgeTests(BridgeCase):
                 (thread_id,automation_id,status,runs_json,created_at,updated_at)
                 VALUES(?,?,'ACCEPTED',?,?,?)""", (key, tid, json.dumps([{"output": output}]), order, order))
         add_run("first", 1, text)
-        page = self.tasks.get(tid)["runs"][0]
+        page = self.tasks.get(tid, include_output=True)["runs"][0]
         result = page["output"]
         add_run("second", 2, "later response")
         self.assertEqual(page["next_offset"], 4000)
         while page["truncated"]:
-            page = self.tasks.get(tid, page["run_id"], page["next_offset"])["runs"][0]
+            page = self.tasks.get(tid, page["run_id"], page["next_offset"], include_output=True)["runs"][0]
             result += page["output"]
         self.assertEqual(result, text)
         self.assertIsNone(page["next_offset"])

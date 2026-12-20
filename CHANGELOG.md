@@ -8,6 +8,15 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- `wb_update` edits the name, prompt or schedule of a paused task, so changing a task no
+  longer needs a delete and a recreate.
+- `wb_get` accepts `runs_limit`, `include_output`, `page_size` and `include_evidence`. A
+  plain call now returns the newest run without its text and reports `output_chars`, so
+  agents only pay for text they ask for.
+- `wb_create` accepts a caller-supplied `task_id`; a retry with the same fields returns
+  the existing paused task with `idempotent: true` instead of creating a duplicate.
+- `wb_run_once` makes an active task due immediately for one extra run without changing
+  its recurring rule.
 - mypy type checking and ruff, pinned in a locked `dev` dependency group and run both
   locally and in CI.
 - PyPI publishing: the `publish` workflow builds the distributions on a GitHub Release

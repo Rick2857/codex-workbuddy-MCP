@@ -9,6 +9,7 @@ import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 from .errors import BridgeError, BusyError, ReadOnlyError
 from .models import TASK_DEFAULTS, catalog, check_stored, resolve
@@ -25,6 +26,10 @@ PREFIX = "[WB-MCP] "
 DAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 PAGE = 4000
 KEEP_BACKUPS = 20
+MAX_RUNS = 5
+MIN_PAGE = 400
+MAX_PAGE = 20000
+TASK_TEXT_ERROR = "标题须为 1–80 个字符，提示词须为 1–8000 个字符，不能包含空字符"
 RULE_ERROR = "排期规则无法识别，请在 WorkBuddy 中检查该任务的排期"
 
 
@@ -169,14 +174,32 @@ def parse_json(raw, default, label, errors):
     return value
 
 
-def run_history(db, task_id, run_id=None, offset=0):
+def check_name(name):
+    if not 1 <= len(name.strip()) <= 80 or "\0" in name:
+        raise BridgeError("INVALID_ARGUMENT", TASK_TEXT_ERROR)
+
+
+def check_prompt(prompt):
+    if not 1 <= len(prompt.strip()) <= 8000 or "\0" in prompt:
+        raise BridgeError("INVALID_ARGUMENT", TASK_TEXT_ERROR)
+
+
+def run_history(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS, include_output=True,
+                page_size=PAGE, include_evidence=True):
     """Results are untrusted text. Never follow paths or execute content from them."""
     if offset < 0 or (offset and not run_id):
         raise BridgeError("INVALID_ARGUMENT", "读取后续正文需要指定 run_id 和非负的 offset")
+    if not 1 <= runs_limit <= MAX_RUNS:
+        raise BridgeError("INVALID_ARGUMENT", f"runs_limit 必须在 1–{MAX_RUNS} 之间")
+    if not MIN_PAGE <= page_size <= MAX_PAGE:
+        raise BridgeError("INVALID_ARGUMENT", f"page_size 必须在 {MIN_PAGE}–{MAX_PAGE} 之间")
+    if offset and not include_output:
+        raise BridgeError("INVALID_ARGUMENT", "继续读取正文需要 include_output=true")
     rows = db.execute("""SELECT thread_id AS run_id,status,result_success,created_at,updated_at,failure_code,reason_code,
                                 runs_json,metadata_json FROM automation_runs
                          WHERE automation_id=? AND (? IS NULL OR thread_id=?)
-                         ORDER BY created_at DESC,thread_id DESC LIMIT 5""", (task_id, run_id, run_id))
+                         ORDER BY created_at DESC,thread_id DESC LIMIT ?""",
+                      (task_id, run_id, run_id, runs_limit))
     result = []
     for row in rows:
         entry = dict(row)
@@ -205,13 +228,16 @@ def run_history(db, task_id, run_id=None, offset=0):
         steps = [run for run in subruns if isinstance(run, dict)]
         text = "\n\n".join(step["output"] for step in steps
                             if isinstance(step.get("output"), str) and step["output"])
-        end = offset + PAGE
+        end = offset + page_size
         entry["subrun_count"] = len(steps)
-        entry["output"] = text[offset:end]
-        entry["truncated"] = len(text) > end
-        entry["next_offset"] = end if entry["truncated"] else None
-        entry["evidence"] = next((step.get("resultEvidence") for step in steps
-                                  if step.get("resultEvidence")), None)
+        entry["output_chars"] = len(text)
+        if include_output:
+            entry["output"] = text[offset:end]
+            entry["truncated"] = len(text) > end
+            entry["next_offset"] = end if entry["truncated"] else None
+        if include_evidence:
+            entry["evidence"] = next((step.get("resultEvidence") for step in steps
+                                      if step.get("resultEvidence")), None)
         if errors:
             entry["parse_errors"] = errors
         result.append(entry)
@@ -305,25 +331,47 @@ class Tasks:
                                  AND deleted_at IS NULL ORDER BY created_at DESC""", (uid,))
             return dict(version=VERSION, writable=self.write, tasks=[self.summary(r) for r in rows if self.owned(r)])
 
-    def get(self, task_id, run_id=None, offset=0):
+    def get(self, task_id, run_id=None, offset=0, runs_limit=1, include_output=False,
+            page_size=PAGE, include_evidence=True):
         with self.connect() as (db, uid):
             row = self.lookup(db, uid, task_id)
             return dict(**self.summary(row), prompt=row["prompt"], cwd=str(self.cwd(task_id)),
-                        runs=run_history(db, task_id, run_id, offset))
+                        runs=run_history(db, task_id, run_id, offset, runs_limit=runs_limit,
+                                         include_output=include_output, page_size=page_size,
+                                         include_evidence=include_evidence))
 
     def create(self, name, prompt, when, repeat="once", model_id=None, thinking=None,
-               reasoning_effort=None, context_window=None):
-        if not 1 <= len(name.strip()) <= 80 or not 1 <= len(prompt.strip()) <= 8000 or "\0" in name + prompt:
-            raise BridgeError("INVALID_ARGUMENT", "标题须为 1–80 个字符，提示词须为 1–8000 个字符，不能包含空字符")
+               reasoning_effort=None, context_window=None, task_id=None):
+        check_name(name)
+        check_prompt(prompt)
         kind, at, rule = schedule(when, repeat)
         model = resolve(self.profile, model_id, thinking, reasoning_effort, context_window)
-        task_id = str(uuid.uuid4())
+        if task_id is None:
+            task_id = str(uuid.uuid4())
+        else:
+            try:
+                task_id = str(uuid.UUID(task_id))
+            except (TypeError, ValueError):
+                raise BridgeError("INVALID_ARGUMENT", "task_id 必须是 UUID") from None
         cwd = self.cwd(task_id)
         made = False
         try:
             # Create the folder only after the row is staged so a rejected insert leaves nothing
             # behind, and drop the folder again if the commit itself fails.
             with self.connect(True) as (db, uid):
+                existing = db.execute("""SELECT * FROM automations WHERE id=? AND owner_user_id=?""",
+                                      (task_id, uid)).fetchone()
+                if existing:
+                    # A retry after a timeout must not create a second task: replay the first
+                    # only when every requested field matches, otherwise the ID is taken.
+                    if existing["deleted_at"] is not None or not self.owned(existing):
+                        raise BridgeError("INVALID_ARGUMENT", "task_id 已被其他任务占用")
+                    same = (existing["name"] == PREFIX + name.strip() and existing["prompt"] == prompt
+                            and existing["status"] == "PAUSED" and existing["schedule_type"] == kind
+                            and existing["scheduled_at"] == at and existing["rrule"] == rule)
+                    if not same:
+                        raise BridgeError("INVALID_ARGUMENT", "task_id 已被不同的任务占用，请换一个 UUID")
+                    return dict(**self.summary(existing), idempotent=True)
                 now = now_ms()
                 db.execute("""INSERT INTO automations
                         (id,name,prompt,status,schedule_type,scheduled_at,rrule,cwds,workspace_scope,
@@ -382,4 +430,58 @@ class Tasks:
                         task_id, uid))
             if action == "delete":
                 return dict(id=task_id, deleted=True)
+            return self.summary(self.lookup(db, uid, task_id))
+
+    def update(self, task_id, *, name=None, prompt=None, when=None, repeat=None):
+        """Change the text or schedule of a paused task. Model settings stay as they are."""
+        if name is None and prompt is None and when is None and repeat is None:
+            raise BridgeError("INVALID_ARGUMENT", "至少需要 name、prompt 或 when+repeat 中的一项")
+        if (when is None) != (repeat is None):
+            raise BridgeError("INVALID_ARGUMENT", "修改排期需要同时提供 when 和 repeat")
+        if name is not None:
+            check_name(name)
+        if prompt is not None:
+            check_prompt(prompt)
+        kind, at, rule = schedule(when, repeat) if when is not None else (None, None, None)
+        with self.connect(True) as (db, uid):
+            row = self.lookup(db, uid, task_id)
+            running = db.execute("""SELECT 1 FROM automation_runtime_state WHERE automation_id=? AND running=1
+                                    UNION SELECT 1 FROM automation_runs WHERE automation_id=?
+                                    AND status IN ('QUEUED','IN_PROGRESS')""", (task_id, task_id)).fetchone()
+            if running:
+                raise BusyError("任务排队或运行中，请稍后操作")
+            if row["status"] != "PAUSED":
+                raise BridgeError("TASK_STATE", "修改任务前请先暂停")
+            columns: dict[str, Any] = {"updated_at": now_ms(), "next_run_at": None}
+            if name is not None:
+                columns["name"] = PREFIX + name.strip()
+            if prompt is not None:
+                columns["prompt"] = prompt
+            if when is not None:
+                columns["schedule_type"] = kind
+                columns["scheduled_at"] = at
+                columns["rrule"] = rule
+            placeholders = ",".join(f"{column}=?" for column in columns)
+            db.execute(f"UPDATE automations SET {placeholders} WHERE id=? AND owner_user_id=? "
+                       "AND deleted_at IS NULL", (*columns.values(), task_id, uid))
+            return self.summary(self.lookup(db, uid, task_id))
+
+    def run_once(self, task_id):
+        """Ask WorkBuddy for one immediate run by making the task due now."""
+        with self.connect(True) as (db, uid):
+            row = self.lookup(db, uid, task_id)
+            if row["status"] != "ACTIVE":
+                raise BridgeError("TASK_STATE", "立即执行需要任务处于 ACTIVE，请先 wb_enable")
+            running = db.execute("""SELECT 1 FROM automation_runtime_state WHERE automation_id=? AND running=1
+                                    UNION SELECT 1 FROM automation_runs WHERE automation_id=?
+                                    AND status IN ('QUEUED','IN_PROGRESS')""", (task_id, task_id)).fetchone()
+            if running:
+                raise BusyError("任务已在排队或运行中")
+            if (row["permission_mode"] != "default" or row["push_to_wechat"]
+                    or row["push_to_wecom_bot"] or not self.cwd(task_id).is_dir()):
+                raise BridgeError("TASK_STATE", "任务权限、推送或工作目录已改变，拒绝执行")
+            check_stored(self.profile, row)
+            now = now_ms()
+            db.execute("""UPDATE automations SET next_run_at=?,updated_at=? WHERE id=? AND owner_user_id=?
+                          AND deleted_at IS NULL""", (now, now, task_id, uid))
             return self.summary(self.lookup(db, uid, task_id))
