@@ -1,7 +1,7 @@
 # WorkBuddy MCP
 
 [![checks](https://github.com/Rick2857/workbuddy-mcp/actions/workflows/checks.yml/badge.svg)](https://github.com/Rick2857/workbuddy-mcp/actions/workflows/checks.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
 [中文说明](README.md) · [Codex example](examples/codex.example.toml) · [Development and verification](docs/verification.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
@@ -64,4 +64,4 @@ The server is local-only: it opens no port, sends no telemetry and keeps task an
 
 ## License
 
-[MIT](LICENSE).
+[MITNC-1.0 (MIT + NO CLAUDE)](LICENSE). Everyone except Anthropic, PBC, its affiliates, and its crawlers and training or evaluation pipelines keeps the same permissions as MIT (use, copy, modify, merge, publish, distribute, sublicense and sell); Anthropic-related parties receive no rights at all. MITNC-1.0 is a source-available license, not an OSI-approved open source license.

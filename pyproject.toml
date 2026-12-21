@@ -3,7 +3,7 @@ name = "workbuddy-mcp"
 version = "0.1.0"
 description = "Local stdio MCP bridge for WorkBuddy AI scheduled tasks on Windows"
 readme = "README.md"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "Rick", email = "118002395+Rick2857@users.noreply.github.com" }]
