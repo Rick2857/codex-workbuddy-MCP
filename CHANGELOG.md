@@ -34,12 +34,6 @@ All notable changes are recorded here. The format follows
   and uploads them with trusted publishing, so no API token is stored in the repository.
 - Installation from PyPI via `uvx workbuddy-mcp` and `uv tool install workbuddy-mcp`.
 
-### Changed
-
-- The repository switched from MIT to MITNC-1.0 (MIT + NO CLAUDE): MIT-style
-  permissions for everyone except Anthropic, PBC and its affiliates, crawlers and
-  training or evaluation pipelines. See `LICENSE`.
-
 ## [0.1.0] - 2026-12-19
 
 First public release. The bridge targets WorkBuddy AI 5.12.5 on Windows and refuses to

@@ -1,7 +1,7 @@
 # WorkBuddy MCP
 
 [![checks](https://github.com/Rick2857/workbuddy-mcp/actions/workflows/checks.yml/badge.svg)](https://github.com/Rick2857/workbuddy-mcp/actions/workflows/checks.yml)
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
 [English guide](README.en.md) · [配置示例](examples/codex.example.toml) · [开发与验证](docs/verification.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [更新日志](CHANGELOG.md)
@@ -106,7 +106,7 @@ uv run --locked workbuddy-mcp-client list
 
 ## 许可证
 
-[MITNC-1.0（MIT + NO CLAUDE）](LICENSE)：除 Anthropic, PBC 及其关联方、由其运营的爬虫与训练/评估管线外，其余使用者保留与 MIT 相同的权利（使用、复制、修改、合并、发布、分发、再许可和销售）；Anthropic 相关方不获任何授权。MITNC-1.0 是源码可见（source-available）许可，不属于 OSI 定义的开源许可。
+[MIT](LICENSE)。
 
 ## 数据与恢复
 

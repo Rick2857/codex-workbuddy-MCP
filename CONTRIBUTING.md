@@ -76,7 +76,7 @@ local test pass.
 - Confirm that no test or fixture writes outside the temporary directory, and that
   no personal data is included.
 - By contributing you agree that your contribution is licensed under the
-  [MITNC-1.0 license](LICENSE) used by this repository.
+  [MIT license](LICENSE) used by this repository.
 
 ## Code of conduct
 
