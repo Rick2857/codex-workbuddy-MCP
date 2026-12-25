@@ -60,6 +60,20 @@ All notable changes are recorded here. The format follows
   list for MCP argument validation failures (mapped to `INVALID_ARGUMENT`).
 - `wb_models(model_id)` now normalizes spacing/case like `wb_create` and reports
   `MODEL_UNKNOWN` with the available model ids.
+- Resource parity: `workbuddy://tasks/deleted`, `workbuddy://tasks/drifted` and
+  `workbuddy://tasks/all` expose hidden task sets; templates
+  `workbuddy://tasks/{task_id}/runs/{run_id}/pages/{offset}` and
+  `workbuddy://tasks/{task_id}/run-pages/{runs_cursor}` page run text and older runs.
+- Reasoning-effort values are taken entirely from the WorkBuddy catalog (the built-in
+  effort list is gone). Bridge defaults can be overridden with
+  `WORKBUDDY_MCP_DEFAULT_MODEL`, `WORKBUDDY_MCP_DEFAULT_THINKING`,
+  `WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT` and `WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW`;
+  `wb_models.bridge_defaults` and the MCP instructions reflect the effective values.
+- `WORKBUDDY_MCP_PROFILE` / `WORKBUDDY_MCP_STATE` override the profile and state
+  directories; `server.py` also accepts `--profile` / `--state`, and the CLI passes
+  the variables to its child server.
+- `scripts/check_release_tag.py` verifies a release tag matches `project.version`;
+  `publish.yml` runs it on release events before building.
 
 ### Fixed
 
@@ -94,6 +108,12 @@ All notable changes are recorded here. The format follows
   and `reason`; `scripts/schema_diff.py` reports the same acceptance decision.
 - `VERSION_UNVERIFIED` is no longer emitted; a missing or unreadable `last-launch.json`
   remains `PROFILE_NOT_FOUND`.
+- `tasks.py` is split into `schema.py` (version/DDL/capability contract),
+  `scheduling.py` (schedule parsing and time conversion) and `backups.py` (checked
+  snapshots); `tasks.py` re-exports the moved symbols for existing callers.
+- Repository URLs in `pyproject.toml` and README badges now use the current
+  `Rick2857/codex-workbuddy-MCP` name; the PyPI trusted-publisher note in
+  `CONTRIBUTING.md` names the current repository.
 
 ## [0.1.0] - 2026-12-19
 

@@ -17,6 +17,9 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+      - name: Check release tag matches project version
+        if: github.event_name == 'release'
+        run: python3 scripts/check_release_tag.py "${{ github.ref_name }}"
       - run: uv build
       - uses: actions/upload-artifact@v7
         with:

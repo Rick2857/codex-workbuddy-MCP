@@ -1,14 +1,19 @@
 """Guardrails and behavior of the SQLite task adapter."""
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import unittest
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 from workbuddy_mcp.errors import BridgeError, BusyError, ReadOnlyError, error_payload
+from workbuddy_mcp.models import task_defaults_from_env
 from workbuddy_mcp.tasks import VERSION, Tasks, check_schema, is_busy_error, schedule
 from .fixtures import BridgeCase, TABLES, model_fixture
 
@@ -904,6 +909,47 @@ class BridgeTests(BridgeCase):
         self.assertEqual(schema_error.exception.details,
                          {"table": "automations", "problem": "missing_columns",
                           "columns": ["reasoning_effort"]})
+
+    def test_model_catalog_dynamic_efforts_and_defaults_env(self):
+        config = self.root / "product-snapshots" / "acc-product-config-test.json"
+        data = json.loads(config.read_text(encoding="utf-8"))
+        data["models"][0]["reasoning"]["supportedEfforts"].append("ultra")
+        config.write_text(json.dumps(data), encoding="utf-8")
+        caps = self.tasks.models("deepseek-v4.1-flash")
+        self.assertIn("ultra", caps["reasoning_efforts"])
+        row = self.tasks.create("动态档位", "OK", self.when, reasoning_effort="ultra")
+        self.assertEqual(row["reasoning_effort"], "ultra")
+        self.assertEqual(task_defaults_from_env({}), dict(model_id="deepseek-v4.1-flash", thinking=True,
+                                                         reasoning_effort="max", context_window=1000000))
+        custom = task_defaults_from_env({"WORKBUDDY_MCP_DEFAULT_MODEL": " switchable ",
+                                         "WORKBUDDY_MCP_DEFAULT_THINKING": "false",
+                                         "WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW": "600K"})
+        self.assertEqual(custom, dict(model_id="switchable", thinking=False,
+                                      reasoning_effort=None, context_window=600000))
+        with self.assertRaises(RuntimeError):
+            task_defaults_from_env({"WORKBUDDY_MCP_DEFAULT_THINKING": "maybe"})
+        with self.assertRaises(RuntimeError):
+            task_defaults_from_env({"WORKBUDDY_MCP_DEFAULT_THINKING": "false",
+                                    "WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT": "max"})
+        with self.assertRaises(RuntimeError):
+            task_defaults_from_env({"WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW": "bogus"})
+
+    def test_profile_state_and_default_model_env_overrides(self):
+        env = dict(os.environ)
+        env.update({"WORKBUDDY_MCP_PROFILE": str(self.root / "profile-from-env"),
+                    "WORKBUDDY_MCP_STATE": str(self.root / "state-from-env"),
+                    "WORKBUDDY_MCP_DEFAULT_MODEL": "switchable"})
+        code = ("import json, workbuddy_mcp.tasks as t; from workbuddy_mcp.models import TASK_DEFAULTS; "
+                "print(json.dumps({'home': str(t.HOME), 'state': str(t.STATE), "
+                "'model': TASK_DEFAULTS['model_id']}))")
+        result = subprocess.run([sys.executable, "-c", code], cwd=str(Path(__file__).resolve().parent.parent),
+                                env=env, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(Path(data["home"]).resolve(), (self.root / "profile-from-env").resolve())
+        self.assertEqual(Path(data["state"]).resolve(), (self.root / "state-from-env").resolve())
+        self.assertEqual(data["model"], "switchable")
 
 
 if __name__ == "__main__":

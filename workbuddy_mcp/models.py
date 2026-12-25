@@ -1,15 +1,11 @@
 """Local WorkBuddy model choices, filtered like the WorkBuddy task scheduler."""
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, NoReturn
 
 from .errors import BridgeError
-
-EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
-TASK_DEFAULTS = dict(model_id="deepseek-v4.1-flash", thinking=True,
-                     reasoning_effort="max", context_window=1_000_000)
-
 
 def _shape_error(detail: str) -> NoReturn:
     raise BridgeError("MODEL_CATALOG_UNAVAILABLE",
@@ -44,7 +40,7 @@ def _capabilities(model: dict[str, Any]) -> dict[str, Any]:
     if declared is not None and not isinstance(declared, bool):
         _shape_error(f"{model_id}.supportsReasoning")
     raw_efforts = _list(reasoning.get("supportedEfforts"), f"{model_id}.reasoning.supportedEfforts")
-    efforts = [v for v in raw_efforts if isinstance(v, str) and v in EFFORTS]
+    efforts = list(dict.fromkeys(v for v in raw_efforts if isinstance(v, str)))
     supports = only or bool(declared) or bool(raw_efforts)
     disable = reasoning.get("canDisableThinking")
     if disable is not None and not isinstance(disable, bool):
@@ -131,6 +127,46 @@ def parse_window(value):
             return int(match[1]) * {"": 1, "k": 1000, "m": 1000000}[match[2]]
     raise BridgeError("INVALID_MODEL", "context_window 使用整数 token 数或十进制 K/M 档位，例如 1M",
                       {"field": "context_window", "expected": "integer tokens or a decimal K/M label"})
+
+
+def _env_flag(raw: str, name: str) -> bool:
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise RuntimeError(f"{name} 必须是 true/false，实际为 {raw!r}")
+
+
+def task_defaults_from_env(environ=None):
+    """Bridge defaults; deployments can override them with WORKBUDDY_MCP_DEFAULT_* variables."""
+    env = os.environ if environ is None else environ
+    model_id = (env.get("WORKBUDDY_MCP_DEFAULT_MODEL") or "").strip() or "deepseek-v4.1-flash"
+    raw_thinking = env.get("WORKBUDDY_MCP_DEFAULT_THINKING")
+    thinking = True if raw_thinking is None else _env_flag(raw_thinking, "WORKBUDDY_MCP_DEFAULT_THINKING")
+    raw_effort = env.get("WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT")
+    if raw_effort is None:
+        effort = "max" if thinking else None
+    else:
+        effort = raw_effort.strip().lower()
+        if effort in ("", "none", "null"):
+            effort = None
+    if not thinking and effort is not None:
+        raise RuntimeError("thinking 关闭时 WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT 必须为空或 none")
+    raw_window = env.get("WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW")
+    if raw_window is None:
+        window = 1_000_000
+    elif raw_window.strip().lower() in ("", "none", "null"):
+        window = None
+    else:
+        try:
+            window = parse_window(raw_window.strip())
+        except BridgeError as error:
+            raise RuntimeError(f"WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW 无效：{error.message}") from None
+    return dict(model_id=model_id, thinking=thinking, reasoning_effort=effort, context_window=window)
+
+
+TASK_DEFAULTS = task_defaults_from_env()
 
 
 def resolve(profile, model_id=None, thinking=None, reasoning_effort=None, context_window=None):

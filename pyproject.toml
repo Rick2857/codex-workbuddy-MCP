@@ -26,10 +26,10 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/Rick2857/workbuddy-mcp"
-Issues = "https://github.com/Rick2857/workbuddy-mcp/issues"
-Changelog = "https://github.com/Rick2857/workbuddy-mcp/blob/main/CHANGELOG.md"
-Security = "https://github.com/Rick2857/workbuddy-mcp/blob/main/SECURITY.md"
+Repository = "https://github.com/Rick2857/codex-workbuddy-MCP"
+Issues = "https://github.com/Rick2857/codex-workbuddy-MCP/issues"
+Changelog = "https://github.com/Rick2857/codex-workbuddy-MCP/blob/main/CHANGELOG.md"
+Security = "https://github.com/Rick2857/codex-workbuddy-MCP/blob/main/SECURITY.md"
 
 [project.scripts]
 workbuddy-mcp = "workbuddy_mcp.server:main"

@@ -13,13 +13,18 @@ from mcp.client.stdio import get_default_environment, stdio_client
 
 HERE = Path(__file__).resolve().parent.parent
 TOOLS = {"run-once": "wb_run_once"}
+ENV_PASSTHROUGH = ("WORKBUDDY_MCP_PROFILE", "WORKBUDDY_MCP_STATE", "WORKBUDDY_MCP_DEFAULT_MODEL",
+                   "WORKBUDDY_MCP_DEFAULT_THINKING", "WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT",
+                   "WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW")
 
 
 @asynccontextmanager
 async def connect(*args):
+    env = {**get_default_environment(), "LOCALAPPDATA": os.environ["LOCALAPPDATA"]}
+    env.update({name: os.environ[name] for name in ENV_PASSTHROUGH if name in os.environ})
     params = StdioServerParameters(command=sys.executable, args=["-E", "-s", "-X", "utf8", *args],
                                    cwd=str(HERE),
-                                   env={**get_default_environment(), "LOCALAPPDATA": os.environ["LOCALAPPDATA"]})
+                                   env=env)
     async with stdio_client(params) as (source, sink):
         async with ClientSession(source, sink, read_timeout_seconds=timedelta(seconds=660)) as session:
             await session.initialize()

@@ -49,8 +49,10 @@ afterwards.
 - The `mcp` SDK stays on 1.x: 2.x renames `FastMCP` to `MCPServer` and requires
   Python 3.11, while this project supports 3.10. Treat that migration as a separate,
   deliberate change rather than a dependency bump.
-- Keep the module boundaries: `server.py` defines tools, `tasks.py` owns database
-  access and transactions, `models.py` owns the catalog, `errors.py` owns codes.
+- Keep the module boundaries: `server.py` defines tools/resources, `tasks.py` owns
+  database access, transactions, ownership and pagination, `schema.py` owns the
+  version/schema contract, `scheduling.py` owns schedule parsing, `backups.py` owns
+  snapshots, `models.py` owns the catalog and `errors.py` owns codes.
 - User-facing errors raise `BridgeError(code, message)` from `workbuddy_mcp/errors.py`
   so callers keep a stable code. Do not raise bare `ValueError` for new rejections.
 - Commit messages are English, imperative mood, one concern per commit. Describe the
@@ -92,10 +94,12 @@ Participation is covered by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 1. Move the entries out of `[Unreleased]` in `CHANGELOG.md` and update `version` in
    `pyproject.toml`.
 2. Run `uv lock` if any dependency changed, then the full local check list above.
-3. Commit, tag `vX.Y.Z` and publish a GitHub Release.
+3. Commit, tag `vX.Y.Z` and publish a GitHub Release. The tag (with or without `v`) must
+   match `project.version`; `publish.yml` runs `scripts/check_release_tag.py` and fails
+   the build before uploading on a mismatch.
 4. The `publish` workflow builds the sdist and wheel and uploads them to PyPI through
    trusted publishing; no token is stored in the repository.
 
 Configure the PyPI trusted publisher before the first release: owner `Rick2857`,
-repository `workbuddy-mcp`, workflow `publish.yml`, environment `pypi`. If that is
+repository `codex-workbuddy-MCP`, workflow `publish.yml`, environment `pypi`. If that is
 missing, the publish job fails without uploading anything.

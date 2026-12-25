@@ -1,6 +1,6 @@
 # WorkBuddy MCP
 
-[![checks](https://github.com/Rick2857/workbuddy-mcp/actions/workflows/checks.yml/badge.svg)](https://github.com/Rick2857/workbuddy-mcp/actions/workflows/checks.yml)
+[![checks](https://github.com/Rick2857/codex-workbuddy-MCP/actions/workflows/checks.yml/badge.svg)](https://github.com/Rick2857/codex-workbuddy-MCP/actions/workflows/checks.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
@@ -63,7 +63,7 @@ uv run --locked workbuddy-mcp-client list
 
 前五项为只读工具（`wb_models`、`wb_list`、`wb_get`、`wb_doctor`、`wb_wait`），其余七项需要写入权限。命令行客户端会根据子命令启动对应模式的临时服务。原有 `python server.py [--write]` 与 `python client.py <子命令>` 入口仍可使用。
 
-只读的 MCP 资源提供同样的数据：`workbuddy://tasks`、`workbuddy://tasks/{task_id}`、`workbuddy://tasks/{task_id}/runs/{run_id}`（JSON）。另有两个 prompt 模板：`schedule_digest`（起草一个待审的简报任务）与 `review_task`（启用前汇总任务内容）。`wb_list` 用 `limit`（1–200）和上一次返回的 `next_cursor` 分页，`count` 是符合过滤条件的任务总数，不是本页条数。默认只列出未删除、归属完整的桥接任务；`include_deleted=true` 额外列出已软删除任务（`deleted` / `deleted_at`），`include_drifted=true` 额外列出名称前缀或目录漂移的桥接任务（`drifted` / `drift_reason`），两个标志可同时使用。
+只读的 MCP 资源提供同样的数据：`workbuddy://tasks`、`workbuddy://tasks/{task_id}`、`workbuddy://tasks/{task_id}/runs/{run_id}`（JSON），另有 `workbuddy://tasks/deleted`、`workbuddy://tasks/drifted`、`workbuddy://tasks/all` 分别包含软删除、漂移或两者兼有的任务；两个资源模板 `workbuddy://tasks/{task_id}/runs/{run_id}/pages/{offset}`（按字符偏移翻页一条 run 的正文）与 `workbuddy://tasks/{task_id}/run-pages/{runs_cursor}`（用 `next_runs_cursor` 取更早的 run 概览）。还有两个 prompt 模板：`schedule_digest`（起草一个待审的简报任务）与 `review_task`（启用前汇总任务内容）。`wb_list` 用 `limit`（1–200）和上一次返回的 `next_cursor` 分页，`count` 是符合过滤条件的任务总数，不是本页条数。默认只列出未删除、归属完整的桥接任务；`include_deleted=true` 额外列出已软删除任务（`deleted` / `deleted_at`），`include_drifted=true` 额外列出名称前缀或目录漂移的桥接任务（`drifted` / `drift_reason`），两个标志可同时使用。
 
 ### 创建并核对任务
 
@@ -88,6 +88,8 @@ uv run --locked workbuddy-mcp-client list
 
 - 单次任务使用 `repeat="once"` 和带时区的未来时间，例如 `2030-01-02T09:00:00+08:00`。重复任务使用系统本地时间 `HH:MM`，支持 `daily`、`weekdays`（周一至周五，忽略调休）或单个星期代码 `MO` 至 `SU`。返回的排期时间为 UTC，运行记录时间戳为 Unix 毫秒。
 - 默认使用 `deepseek-v4.1-flash`、`thinking=true`、`reasoning_effort="max"`、`context_window=1000000`。可逐项覆盖。换用其他模型时仅继承兼容设置。默认模型或档位不可用时会拒绝写入，请通过 `wb_models` 选择有效值。
+- 推理强度档位完全取自 WorkBuddy 模型清单，不再受内置档位列表限制。桥接默认值可用环境变量覆盖：`WORKBUDDY_MCP_DEFAULT_MODEL`、`WORKBUDDY_MCP_DEFAULT_THINKING`（true/false）、`WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT`（空或 none 表示不指定；thinking=false 时不能指定强度）、`WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW`（整数或十进制 K/M；空或 none 表示交给 WorkBuddy 原生默认）。`wb_models` 的 `bridge_defaults` 会反映覆盖后的值，MCP 指令里的默认值描述也会同步；CLI 客户端会把这些变量传给子服务。
+- 数据/状态目录可用环境变量 `WORKBUDDY_MCP_PROFILE`、`WORKBUDDY_MCP_STATE` 覆盖 `~/.workbuddy-ai` 与 `%LOCALAPPDATA%\WorkBuddyMCP`；直接运行服务端也可用 `--profile` / `--state`，CLI 客户端会传递这两个环境变量。
 - `wb_configure` 需提供 `task_id` 和 `model_id`。省略的参数会重新应用兼容的默认值。只有允许关闭思考的模型才接受 `thinking=false`，此时不要传推理强度。窗口支持整数或十进制 K/M，1M 等于 1,000,000，窗口大小不会限制累计费用。`wb_update` 只改文字和排期，不动模型设置。
 - `wb_get` 顶层返回保存的模型设置。`runs[].runtime` 在能关联到相应后台会话时返回实际模型、推理强度、窗口及用量（`used` / `capacity`）；若 `session_usage.credit_json` 可解析，还返回 `used_credits`（该会话积分 JSON 各数值项之和）。模型权益与实际执行由 WorkBuddy 决定。
 

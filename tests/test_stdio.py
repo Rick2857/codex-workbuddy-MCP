@@ -46,9 +46,14 @@ class StdioTests(BridgeCase):
             self.assertEqual(renamed["status"], "PAUSED")
             resources = {str(item.uri) for item in (await client.list_resources()).resources}
             self.assertIn("workbuddy://tasks", resources)
+            self.assertIn("workbuddy://tasks/deleted", resources)
+            self.assertIn("workbuddy://tasks/drifted", resources)
+            self.assertIn("workbuddy://tasks/all", resources)
             templates = {item.uriTemplate
                          for item in (await client.list_resource_templates()).resourceTemplates}
             self.assertIn("workbuddy://tasks/{task_id}", templates)
+            self.assertIn("workbuddy://tasks/{task_id}/runs/{run_id}/pages/{offset}", templates)
+            self.assertIn("workbuddy://tasks/{task_id}/run-pages/{runs_cursor}", templates)
             listed = json.loads((await client.read_resource(AnyUrl("workbuddy://tasks"))).contents[0].text)
             self.assertTrue(listed["writable"])
             self.assertIn(tid, [task["id"] for task in listed["tasks"]])
@@ -59,7 +64,10 @@ class StdioTests(BridgeCase):
             message = await client.get_prompt("schedule_digest", {"topic": "AI 新闻"})
             self.assertIn("AI 新闻", message.messages[0].content.text)
             self.assertEqual((await call(client, "wb_enable", task_id=tid))["status"], "ACTIVE")
-            self.assertEqual((await call(client, "wb_run_once", task_id=tid))["status"], "ACTIVE")
+            once = await call(client, "wb_run_once", task_id=tid)
+            self.assertEqual(once["status"], "ACTIVE")
+            self.assertIsNone(once["baseline_run_id"])
+            self.assertIn("previous_next_run_at", once)
 
         # Only this test writes a synthetic result. The bridge reads it via wb_get.
         text = "内容" * 2100
@@ -100,10 +108,16 @@ class StdioTests(BridgeCase):
             second = await call(client, "wb_get", task_id=tid, run_id=first["run_id"],
                                 offset=first["next_offset"], include_output=True)
             self.assertEqual(first["output"] + second["runs"][0]["output"], text)
+            page_doc = json.loads((await client.read_resource(
+                AnyUrl(f"workbuddy://tasks/{tid}/runs/r/pages/{first['next_offset']}"))).contents[0].text)
+            self.assertEqual(page_doc["output"], second["runs"][0]["output"])
         async with connect(*args, "--write") as client:
             self.assertEqual((await call(client, "wb_pause", task_id=tid))["status"], "PAUSED")
             self.assertTrue((await call(client, "wb_delete", task_id=tid))["deleted"])
             self.assertEqual((await call(client, "wb_list"))["tasks"], [])
+            deleted_doc = json.loads((await client.read_resource(AnyUrl("workbuddy://tasks/deleted"))).contents[0].text)
+            deleted_row = next(task for task in deleted_doc["tasks"] if task["id"] == tid)
+            self.assertTrue(deleted_row["deleted"])
 
 
 if __name__ == "__main__":
