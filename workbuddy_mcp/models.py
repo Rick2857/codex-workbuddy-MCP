@@ -129,7 +129,8 @@ def parse_window(value):
         match = re.fullmatch(r"([0-9]{1,9})([km]?)", value.strip().lower())
         if match:
             return int(match[1]) * {"": 1, "k": 1000, "m": 1000000}[match[2]]
-    raise BridgeError("INVALID_MODEL", "context_window 使用整数 token 数或十进制 K/M 档位，例如 1M")
+    raise BridgeError("INVALID_MODEL", "context_window 使用整数 token 数或十进制 K/M 档位，例如 1M",
+                      {"field": "context_window", "expected": "integer tokens or a decimal K/M label"})
 
 
 def resolve(profile, model_id=None, thinking=None, reasoning_effort=None, context_window=None):
@@ -138,7 +139,8 @@ def resolve(profile, model_id=None, thinking=None, reasoning_effort=None, contex
     models = catalog(profile)
     key = re.sub(r"\s+", "-", model_id.strip().lower())
     if key not in models:
-        raise BridgeError("INVALID_MODEL", "未知或不可用于定时任务的模型，请先用 wb_models 查询 model_id")
+        raise BridgeError("INVALID_MODEL", "未知或不可用于定时任务的模型，请先用 wb_models 查询 model_id",
+                          {"model_id": key, "available": sorted(models)})
     model = models[key]
     # Fail if the preferred model loses a preset. A different model inherits only
     # compatible defaults. Explicit overrides are always validated as supplied.
@@ -156,20 +158,28 @@ def resolve(profile, model_id=None, thinking=None, reasoning_effort=None, contex
 def validate(model, thinking, reasoning_effort, context_window):
     key = model["model_id"]
     if thinking is not None and type(thinking) is not bool:
-        raise BridgeError("INVALID_MODEL", "thinking 必须为布尔值")
+        raise BridgeError("INVALID_MODEL", "thinking 必须为布尔值",
+                          {"model_id": key, "field": "thinking", "expected": "boolean"})
     if thinking is not None and not model["supports_thinking"]:
-        raise BridgeError("INVALID_MODEL", f"{key} 未声明可设置思考模式")
+        raise BridgeError("INVALID_MODEL", f"{key} 未声明可设置思考模式",
+                          {"model_id": key, "field": "thinking"})
     if thinking is False and reasoning_effort is not None:
-        raise BridgeError("INVALID_MODEL", "关闭思考时不能指定推理强度")
+        raise BridgeError("INVALID_MODEL", "关闭思考时不能指定推理强度",
+                          {"model_id": key, "field": "reasoning_effort"})
     if thinking is False and not model["can_disable_thinking"]:
-        raise BridgeError("INVALID_MODEL", f"{key} 的定时任务不能关闭思考")
+        raise BridgeError("INVALID_MODEL", f"{key} 的定时任务不能关闭思考",
+                          {"model_id": key, "field": "thinking"})
     if reasoning_effort is not None:
         reasoning_effort = reasoning_effort.strip().lower()
         if reasoning_effort not in model["reasoning_efforts"]:
-            raise BridgeError("INVALID_MODEL", f"{key} 可用推理强度为 {model['reasoning_efforts']}")
+            raise BridgeError("INVALID_MODEL", f"{key} 可用推理强度为 {model['reasoning_efforts']}",
+                              {"model_id": key, "field": "reasoning_effort",
+                               "allowed": model["reasoning_efforts"]})
     window = parse_window(context_window)
     if window is not None and window not in model["context_windows"]:
-        raise BridgeError("INVALID_MODEL", f"{key} 可选上下文窗口为 {model['context_windows']}，不支持 {window}")
+        raise BridgeError("INVALID_MODEL", f"{key} 可选上下文窗口为 {model['context_windows']}，不支持 {window}",
+                          {"model_id": key, "field": "context_window",
+                           "allowed": model["context_windows"]})
     if thinking is None:
         thinking = model["supports_thinking"]
     return (key, int(thinking), reasoning_effort, window)
@@ -178,11 +188,13 @@ def validate(model, thinking, reasoning_effort, context_window):
 def check_stored(profile, row):
     if row["model_id"] is None:
         if row["model_is_thinking"] or row["reasoning_effort"] or row["context_window"] is not None:
-            raise BridgeError("INVALID_MODEL", "未指定模型的任务中存在模型参数")
+            raise BridgeError("INVALID_MODEL", "未指定模型的任务中存在模型参数",
+                              {"field": "model_id", "model_id": None})
         return
     model = catalog(profile).get(row["model_id"])
     if model is None:
-        raise BridgeError("INVALID_MODEL", "模型已不在当前定时任务清单中，请重新配置")
+        raise BridgeError("INVALID_MODEL", "模型已不在当前定时任务清单中，请重新配置",
+                          {"model_id": row["model_id"], "field": "model_id"})
     # Non-reasoning models store zero even though they have no thinking control.
     flag: bool | None = bool(row["model_is_thinking"])
     if not flag and not model["supports_thinking"]:

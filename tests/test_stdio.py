@@ -14,7 +14,7 @@ from workbuddy_mcp.server import serve
 from workbuddy_mcp.tasks import SCHEMA, Tasks
 from .fixtures import BridgeCase, TEST_HASHES
 
-READ = {"wb_get", "wb_list", "wb_models", "wb_doctor"}
+READ = {"wb_get", "wb_list", "wb_models", "wb_doctor", "wb_wait"}
 WRITE = {"wb_create", "wb_configure", "wb_update", "wb_enable", "wb_pause", "wb_delete", "wb_run_once"}
 
 
@@ -85,6 +85,11 @@ class StdioTests(BridgeCase):
             self.assertTrue(bad_args.isError)
             self.assertEqual(bad_args.structuredContent["code"], "INVALID_ARGUMENT")
             self.assertFalse(bad_args.structuredContent["retryable"])
+            bad_type = await client.call_tool("wb_wait", {"task_id": tid, "timeout_seconds": "soon"})
+            self.assertTrue(bad_type.isError)
+            self.assertEqual(bad_type.structuredContent["code"], "INVALID_ARGUMENT")
+            self.assertFalse(bad_type.structuredContent["retryable"])
+            self.assertTrue(bad_type.structuredContent["details"]["errors"])
             lean = await call(client, "wb_get", task_id=tid)
             self.assertFalse(lean["runs"][0].get("output"))
             self.assertEqual(lean["runs"][0]["output_chars"], len(text))

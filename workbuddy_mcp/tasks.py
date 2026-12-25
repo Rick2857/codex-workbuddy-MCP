@@ -175,7 +175,8 @@ def check_table_columns(db, table):
     """Accept additive drift, refuse a table that cannot satisfy the bridge's SQL."""
     rows = db.execute(f"PRAGMA table_info({table})").fetchall()
     if not rows:
-        raise BridgeError("SCHEMA_UNVERIFIED", f"表结构与已验证版本不符，已停止操作 {table}: 表不存在或被改名")
+        raise BridgeError("SCHEMA_UNVERIFIED", f"表结构与已验证版本不符，已停止操作 {table}: 表不存在或被改名",
+                          {"table": table, "problem": "missing_table"})
     # PRAGMA rows: cid, name, type, notnull, dflt_value, pk. Positional access works
     # regardless of the connection's row_factory (snapshot checks a plain connection).
     columns = {row[1]: row for row in rows}
@@ -183,13 +184,17 @@ def check_table_columns(db, table):
     missing = [name for name in required if name not in columns]
     if missing:
         raise BridgeError("SCHEMA_UNVERIFIED",
-                          f"表结构与已验证版本不符，已停止操作 {table}: 缺少列 {', '.join(missing)}")
-    wrong = [f"{name} 声明为 {columns[name][2] or '空类型'}，需要 {wanted}"
-             for name, wanted in required.items()
-             if column_affinity(columns[name][2]) != wanted]
-    if wrong:
+                          f"表结构与已验证版本不符，已停止操作 {table}: 缺少列 {', '.join(missing)}",
+                          {"table": table, "problem": "missing_columns", "columns": missing})
+    wrong_types = {name: {"actual": columns[name][2] or "", "expected": wanted}
+                   for name, wanted in required.items()
+                   if column_affinity(columns[name][2]) != wanted}
+    if wrong_types:
+        wrong = [f"{name} 声明为 {info['actual'] or '空类型'}，需要 {info['expected']}"
+                 for name, info in wrong_types.items()]
         raise BridgeError("SCHEMA_UNVERIFIED",
-                          f"表结构与已验证版本不符，已停止操作 {table}: {'; '.join(wrong)}")
+                          f"表结构与已验证版本不符，已停止操作 {table}: {'; '.join(wrong)}",
+                          {"table": table, "problem": "type_mismatch", "columns": wrong_types})
     if table == "automations":
         pk_columns = [name for name, info in columns.items() if info[5]]
         unsupplied = sorted(name for name, info in columns.items()
@@ -199,7 +204,8 @@ def check_table_columns(db, table):
         if unsupplied:
             raise BridgeError("SCHEMA_UNVERIFIED",
                               f"表结构与已验证版本不符，已停止操作 {table}: "
-                              f"新增无默认值的必填列 {', '.join(unsupplied)}")
+                              f"新增无默认值的必填列 {', '.join(unsupplied)}",
+                              {"table": table, "problem": "required_without_default", "columns": unsupplied})
 
 
 def check_schema(db):
@@ -212,7 +218,8 @@ def check_schema(db):
     for table in DEPENDENCY_TABLES:
         check_table_columns(db, table)
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name='automations'").fetchone():
-        raise BridgeError("SCHEMA_UNVERIFIED", "任务表存在未知触发器")
+        raise BridgeError("SCHEMA_UNVERIFIED", "任务表存在未知触发器",
+                          {"table": "automations", "problem": "unexpected_trigger"})
 
 
 def snapshot(db, destination):
@@ -338,8 +345,7 @@ def run_history_page(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS,
         # A run can use a fallback model, or the task may have been edited after it ran.
         sid = metadata.get("sessionId")
         if isinstance(sid, str) and sid:
-            session = db.execute("""SELECT s.model,s.thought_level,s.context_window,s.session_settings,
-                                           u.used,u.size
+            session = db.execute("""SELECT s.model,s.thought_level,s.context_window,s.session_settings,u.*
                                     FROM sessions s JOIN automations a ON a.owner_user_id=s.user_id
                                     LEFT JOIN session_usage u ON u.session_id=s.id
                                     WHERE s.id=? AND a.id=? AND s.is_background_automation=1""",
@@ -348,9 +354,17 @@ def run_history_page(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS,
                 settings = parse_json(session["session_settings"], {}, "session_settings", errors)
                 tags = settings.get("conversationTags")
                 if isinstance(tags, dict) and tags.get("automationId") == task_id:
-                    entry["runtime"] = dict(model_id=session["model"], thought_level=session["thought_level"],
-                                            context_window=session["context_window"], used=session["used"],
-                                            capacity=session["size"])
+                    runtime = dict(model_id=session["model"], thought_level=session["thought_level"],
+                                   context_window=session["context_window"], used=session["used"],
+                                   capacity=session["size"])
+                    raw_credit = session["credit_json"] if "credit_json" in session.keys() else None
+                    if raw_credit:
+                        credits = parse_json(raw_credit, {}, "credit_json", errors)
+                        amounts = [value for value in credits.values()
+                                   if isinstance(value, (int, float)) and not isinstance(value, bool)]
+                        if credits and len(amounts) == len(credits):
+                            runtime["used_credits"] = float(sum(amounts))
+                    entry["runtime"] = runtime
         # The bridge creates a single workspace per task. Limit data sent back over MCP.
         # Join every sub-run so a first step without text cannot hide the reply behind it.
         steps = [run for run in subruns if isinstance(run, dict)]
@@ -436,7 +450,8 @@ class Tasks:
                     self.backup = None
         except sqlite3.Error as error:
             if is_busy_error(error):
-                raise BusyError("WorkBuddy 数据库正忙（可能正在写入），请稍后重试", code="DB_BUSY") from error
+                raise BusyError("WorkBuddy 数据库正忙（可能正在写入），请稍后重试", code="DB_BUSY",
+                                details={"cause": "database_locked"}) from error
             raise
 
     def cwd(self, task_id):
@@ -487,45 +502,57 @@ class Tasks:
         reason = self.drift_reason(row)
         if reason:
             raise BridgeError("TASK_DRIFTED",
-                              f"任务已偏离桥接管理范围（{reason}），已停止操作；请先在 WorkBuddy 中检查该任务")
+                              f"任务已偏离桥接管理范围（{reason}），已停止操作；请先在 WorkBuddy 中检查该任务",
+                              {"task_id": task_id, "reason": reason})
         return row
 
     def summary(self, row):
+        drift = self.drift_reason(row)
         return dict(id=row["id"], name=row["name"], status=row["status"],
                     model_id=row["model_id"],
                     thinking=bool(row["model_is_thinking"]) if row["model_id"] else None,
                     reasoning_effort=row["reasoning_effort"], context_window=row["context_window"],
                     schedule_type=row["schedule_type"], scheduled_at=row["scheduled_at"],
-                    rrule=row["rrule"], next_run_at=iso(row["next_run_at"]))
+                    rrule=row["rrule"], next_run_at=iso(row["next_run_at"]),
+                    deleted=row["deleted_at"] is not None, deleted_at=iso(row["deleted_at"]),
+                    drifted=drift is not None, drift_reason=drift)
 
     def models(self, model_id=None):
         with self.connect():
             choices = catalog(self.profile)
         if model_id is not None:
-            if model_id not in choices:
-                raise BridgeError("MODEL_UNKNOWN", "模型不在当前定时任务清单中")
-            return dict(choices[model_id], bridge_defaults=TASK_DEFAULTS.copy())
+            key = re.sub(r"\s+", "-", model_id.strip().lower())
+            if key not in choices:
+                raise BridgeError("MODEL_UNKNOWN", "模型不在当前定时任务清单中",
+                                  {"model_id": model_id, "available": sorted(choices)})
+            return dict(choices[key], bridge_defaults=TASK_DEFAULTS.copy())
         return {"models": list(choices.values()), "bridge_defaults": TASK_DEFAULTS.copy()}
 
-    def list(self, limit=50, cursor=None):
-        """One page of bridge tasks. cursor is the opaque next_cursor of the previous page."""
+    def listable(self, row, include_deleted=False, include_drifted=False):
+        if row["deleted_at"] is not None and not include_deleted:
+            return False
+        if self.drift_reason(row) is None:
+            return True
+        return include_drifted and self.bridge_related(row)
+
+    def list(self, limit=50, cursor=None, include_deleted=False, include_drifted=False):
+        """One page of bridge tasks. Flags expose soft-deleted and drifted bridge-like tasks."""
         if not 1 <= limit <= 200:
             raise BridgeError("INVALID_ARGUMENT", "limit 必须在 1–200 之间")
         after = decode_cursor(cursor) if cursor is not None else None
-        base = """SELECT * FROM automations WHERE owner_user_id=? AND deleted_at IS NULL"""
+        base = "SELECT * FROM automations WHERE owner_user_id=?"
         with self.connect() as (db, uid):
-            if after is None:
-                rows = db.execute(base + " ORDER BY created_at DESC, id DESC LIMIT ?",
-                                  (uid, limit + 1)).fetchall()
-            else:
+            rows = db.execute(base + " ORDER BY created_at DESC, id DESC", (uid,)).fetchall()
+            visible = [row for row in rows if self.listable(row, include_deleted, include_drifted)]
+            count = len(visible)
+            if after is not None:
                 created_at, last_id = after
-                rows = db.execute(base + """ AND (created_at < ? OR (created_at = ? AND id < ?))
-                                             ORDER BY created_at DESC, id DESC LIMIT ?""",
-                                  (uid, created_at, created_at, last_id, limit + 1)).fetchall()
-            page = rows[:limit]
-            next_cursor = encode_cursor(page[-1]) if page and len(rows) > limit else None
-            tasks = [self.summary(row) for row in page if self.owned(row)]
-            count = sum(1 for row in db.execute(base, (uid,)).fetchall() if self.owned(row))
+                visible = [row for row in visible
+                           if (row["created_at"], str(row["id"])) < (created_at, last_id)]
+            page = visible[:limit]
+            next_cursor = (encode_position(page[-1]["created_at"], page[-1]["id"])
+                           if page and len(visible) > limit else None)
+            tasks = [self.summary(row) for row in page]
         return dict(version=VERSION, writable=self.write, tasks=tasks, count=count, next_cursor=next_cursor)
 
     def doctor(self, deep=False):
@@ -651,7 +678,6 @@ class Tasks:
                                                  include_evidence=include_evidence,
                                                  runs_cursor=runs_cursor)
             return dict(**self.summary(row), prompt=row["prompt"], cwd=str(self.cwd(task_id)),
-                        deleted=row["deleted_at"] is not None, deleted_at=iso(row["deleted_at"]),
                         runs=runs, next_runs_cursor=next_cursor)
 
     def create(self, name, prompt, when, repeat="once", model_id=None, thinking=None,
@@ -722,7 +748,7 @@ class Tasks:
                                     UNION SELECT 1 FROM automation_runs WHERE automation_id=?
                                     AND status IN ('QUEUED','IN_PROGRESS')""", (task_id, task_id)).fetchone()
             if running:
-                raise BusyError("任务排队或运行中，请稍后操作")
+                raise BusyError("任务排队或运行中，请稍后操作", details={"cause": "task_running"})
             if action == "configure":
                 if row["status"] != "PAUSED":
                     raise BridgeError("TASK_STATE", "更改模型参数前请先暂停任务")
@@ -767,7 +793,7 @@ class Tasks:
                                     UNION SELECT 1 FROM automation_runs WHERE automation_id=?
                                     AND status IN ('QUEUED','IN_PROGRESS')""", (task_id, task_id)).fetchone()
             if running:
-                raise BusyError("任务排队或运行中，请稍后操作")
+                raise BusyError("任务排队或运行中，请稍后操作", details={"cause": "task_running"})
             if row["status"] != "PAUSED":
                 raise BridgeError("TASK_STATE", "修改任务前请先暂停")
             columns: dict[str, Any] = {"updated_at": now_ms(), "next_run_at": None}
@@ -794,12 +820,63 @@ class Tasks:
                                     UNION SELECT 1 FROM automation_runs WHERE automation_id=?
                                     AND status IN ('QUEUED','IN_PROGRESS')""", (task_id, task_id)).fetchone()
             if running:
-                raise BusyError("任务已在排队或运行中")
+                raise BusyError("任务已在排队或运行中", details={"cause": "task_running"})
             if (row["permission_mode"] != "default" or row["push_to_wechat"]
                     or row["push_to_wecom_bot"] or not self.cwd(task_id).is_dir()):
                 raise BridgeError("TASK_STATE", "任务权限、推送或工作目录已改变，拒绝执行")
             check_stored(self.profile, row)
+            previous = db.execute("""SELECT thread_id AS run_id FROM automation_runs WHERE automation_id=?
+                                     ORDER BY created_at DESC, thread_id DESC LIMIT 1""", (task_id,)).fetchone()
+            previous_next = iso(row["next_run_at"])
             now = now_ms()
             db.execute("""UPDATE automations SET next_run_at=?,updated_at=? WHERE id=? AND owner_user_id=?
                           AND deleted_at IS NULL""", (now, now, task_id, uid))
-            return self.summary(self.lookup(db, uid, task_id))
+            return dict(**self.summary(self.lookup(db, uid, task_id)),
+                        baseline_run_id=previous["run_id"] if previous else None,
+                        previous_next_run_at=previous_next)
+
+    def wait(self, task_id, after_run_id=None, timeout_seconds=60):
+        """Wait up to timeout_seconds for a run newer than after_run_id to finish."""
+        if type(timeout_seconds) is not int or not 0 <= timeout_seconds <= 600:
+            raise BridgeError("INVALID_ARGUMENT", "timeout_seconds 必须是 0–600 的整数")
+        started = time.monotonic()
+        deadline = started + timeout_seconds
+        baseline_created_at = None
+        with self.connect() as (db, uid):
+            self.lookup(db, uid, task_id)
+            if after_run_id is not None:
+                baseline = db.execute("""SELECT created_at FROM automation_runs
+                                         WHERE automation_id=? AND thread_id=?""",
+                                      (task_id, after_run_id)).fetchone()
+                if not baseline:
+                    raise BridgeError("RUN_NOT_FOUND", "该任务下没有 after_run_id 指定的运行记录",
+                                      {"task_id": task_id, "after_run_id": after_run_id})
+                baseline_created_at = baseline["created_at"]
+        newer = ""
+        if after_run_id is None:
+            params: tuple[Any, ...] = (task_id,)
+        else:
+            newer = "AND (created_at > ? OR (created_at = ? AND thread_id > ?))"
+            params = (task_id, baseline_created_at, baseline_created_at, after_run_id)
+        query = f"""SELECT thread_id AS run_id, status, result_success, created_at
+                    FROM automation_runs WHERE automation_id=? {newer}"""
+        while True:
+            with self.connect() as (db, uid):
+                self.lookup(db, uid, task_id)
+                finished_row = db.execute(query + """ AND result_success IS NOT NULL
+                                                       AND status NOT IN ('QUEUED','IN_PROGRESS')
+                                                       ORDER BY created_at DESC, thread_id DESC LIMIT 1""",
+                                          params).fetchone()
+                candidate = finished_row or db.execute(query + " ORDER BY created_at DESC, thread_id DESC LIMIT 1",
+                                                       params).fetchone()
+            elapsed = round(time.monotonic() - started, 3)
+            if finished_row or time.monotonic() >= deadline:
+                run = None
+                if candidate:
+                    detail = self.get(task_id, candidate["run_id"], include_output=False)
+                    run = detail["runs"][0] if detail["runs"] else None
+                finished = finished_row is not None and run is not None
+                return dict(task_id=task_id, baseline_run_id=after_run_id,
+                            found=run is not None, finished=finished, timed_out=not finished,
+                            elapsed_seconds=elapsed, run=run)
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))

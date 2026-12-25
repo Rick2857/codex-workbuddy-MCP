@@ -47,9 +47,25 @@ All notable changes are recorded here. The format follows
 - MCP tool errors keep the old text line and also return structured
   `structuredContent: {code, message, retryable, details}`; `retryable` is true only for
   `TASK_BUSY` and `DB_BUSY`.
+- `wb_run_once` returns `baseline_run_id` and `previous_next_run_at`; the new read-only
+  `wb_wait(task_id, after_run_id, timeout_seconds)` polls up to 600 seconds for a newer
+  run to finish and returns a lean run summary (also exposed as CLI `wait`).
+- `wb_list` accepts `include_deleted` and `include_drifted`; summaries carry `deleted` /
+  `deleted_at` and `drifted` / `drift_reason`, and pagination/count are computed over the
+  matching set so deleted or drifted tasks are discoverable without knowing their IDs.
+- `runs[].runtime.used_credits` exposes the sum of numeric values in
+  `session_usage.credit_json` when it is present and parsable.
+- Structured error `details` is populated where useful: model `field/allowed/available`,
+  schema `table/problem/columns`, drift `task_id/reason`, busy `cause`, and an `errors`
+  list for MCP argument validation failures (mapped to `INVALID_ARGUMENT`).
+- `wb_models(model_id)` now normalizes spacing/case like `wb_create` and reports
+  `MODEL_UNKNOWN` with the available model ids.
 
 ### Fixed
 
+- `scripts/verify.py --live` now starts `-m workbuddy_mcp.server --write` instead of
+  passing `--write` to `verify.py` itself, which made the live verification fail during
+  MCP initialization.
 - `wb_doctor(deep=true)` now folds a failed `quick_check` into `database.ok` and the
   top-level `ok`; before, the report could still say `ok: true` while the quick_check
   row described corruption.

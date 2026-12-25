@@ -76,7 +76,7 @@ class BridgeCase(unittest.TestCase):
             CREATE TABLE sessions(user_id TEXT, id TEXT, model TEXT, thought_level TEXT,
                 context_window INTEGER, session_settings TEXT, is_background_automation INTEGER);
             CREATE TABLE spaces(user_id TEXT);
-            CREATE TABLE session_usage(session_id TEXT, used INTEGER, size INTEGER);
+            CREATE TABLE session_usage(session_id TEXT, used INTEGER, size INTEGER, credit_json TEXT);
         """)
         self.db.execute("INSERT INTO sessions(user_id) VALUES(?)", (self.uid,))
         self.when = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()

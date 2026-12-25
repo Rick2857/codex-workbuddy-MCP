@@ -19,11 +19,11 @@ class BusyError(RuntimeError):
 
     retryable = True
 
-    def __init__(self, message: str, code: str = "TASK_BUSY"):
+    def __init__(self, message: str, code: str = "TASK_BUSY", details: dict[str, Any] | None = None):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
-        self.details: dict[str, Any] = {}
+        self.details = details or {}
 
 
 class ReadOnlyError(PermissionError):

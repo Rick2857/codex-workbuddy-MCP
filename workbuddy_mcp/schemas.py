@@ -12,6 +12,7 @@ class RuntimeInfo(_Model):
     context_window: int | None = None
     used: int | None = None
     capacity: int | None = None
+    used_credits: float | None = None
 
 
 class RunInfo(_Model):
@@ -47,19 +48,36 @@ class TaskSummary(_Model):
     scheduled_at: str | None = None
     rrule: str | None = None
     next_run_at: str | None = None
+    deleted: bool = False
+    deleted_at: str | None = None
+    drifted: bool = False
+    drift_reason: str | None = None
 
 
 class TaskDetail(TaskSummary):
     prompt: str = ""
     cwd: str = ""
-    deleted: bool = False
-    deleted_at: str | None = None
     runs: list[RunInfo] = Field(default_factory=list)
     next_runs_cursor: str | None = None
 
 
 class CreateResult(TaskSummary):
     idempotent: bool = False
+
+
+class RunOnceResult(TaskSummary):
+    baseline_run_id: str | None = None
+    previous_next_run_at: str | None = None
+
+
+class WaitResult(_Model):
+    task_id: str
+    baseline_run_id: str | None = None
+    found: bool = False
+    finished: bool = False
+    timed_out: bool = False
+    elapsed_seconds: float = 0.0
+    run: RunInfo | None = None
 
 
 class DeleteResult(_Model):
@@ -165,6 +183,7 @@ class DoctorResult(_Model):
 __all__ = [
     "AccountCheck", "BackupCheck", "CreateResult", "DatabaseCheck", "DeleteResult", "DoctorResult",
     "DriftedTask",
-    "ListResult", "ModelCheck", "ProfileCheck", "RunInfo", "RuntimeInfo", "SchemaCheck",
+    "ListResult", "ModelCheck", "ProfileCheck", "RunInfo", "RunOnceResult", "RuntimeInfo", "SchemaCheck",
     "TableCheck", "TaskCounts", "TaskDetail", "TaskSummary", "TriggerCheck", "VersionCheck",
+    "WaitResult",
 ]

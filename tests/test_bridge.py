@@ -56,7 +56,7 @@ class BridgeTests(BridgeCase):
         self.db.execute("""UPDATE sessions SET id='session',model='actual',thought_level='high',
                            context_window=600000,is_background_automation=1,session_settings=?""",
                         (json.dumps({"conversationTags": {"automationId": tid}}),))
-        self.db.execute("INSERT INTO session_usage VALUES('session',123,600000)")
+        self.db.execute("INSERT INTO session_usage(session_id,used,size) VALUES('session',123,600000)")
         result = self.tasks.get(tid)
         self.assertEqual(result["reasoning_effort"], "max")
         self.assertEqual(result["runs"][0]["runtime"], dict(
@@ -468,6 +468,7 @@ class BridgeTests(BridgeCase):
             locker.execute("ROLLBACK")
             locker.close()
         self.assertEqual(caught.exception.code, "DB_BUSY")
+        self.assertEqual(caught.exception.details["cause"], "database_locked")
         self.assertTrue(str(caught.exception).startswith("DB_BUSY: "))
         self.assertEqual(self.tasks.get(tid)["prompt"], "OK")
         self.tasks.update(tid, prompt="解锁后写入")
@@ -639,12 +640,13 @@ class BridgeTests(BridgeCase):
         self.assertIn("required_extra", table["reason"])
 
     def test_error_payload_shape(self):
-        invalid = error_payload(BridgeError("INVALID_ARGUMENT", "bad"))
+        invalid = error_payload(BridgeError("INVALID_ARGUMENT", "bad", {"field": "x"}))
         self.assertEqual(invalid, {"code": "INVALID_ARGUMENT", "message": "bad",
-                                   "retryable": False, "details": {}})
+                                   "retryable": False, "details": {"field": "x"}})
         busy = error_payload(BusyError("task busy"))
         self.assertEqual(busy["code"], "TASK_BUSY")
         self.assertTrue(busy["retryable"])
+        self.assertEqual(busy["details"], {})
         readonly = error_payload(ReadOnlyError("read only"))
         self.assertEqual(readonly["code"], "READ_ONLY")
         self.assertFalse(readonly["retryable"])
@@ -708,6 +710,8 @@ class BridgeTests(BridgeCase):
         with self.assertRaises(BridgeError) as drifted:
             self.tasks.get(tid)
         self.assertEqual(drifted.exception.code, "TASK_DRIFTED")
+        self.assertEqual(drifted.exception.details["task_id"], tid)
+        self.assertTrue(drifted.exception.details["reason"])
         with self.assertRaises(BridgeError) as blocked:
             self.tasks.change(tid, "pause")
         self.assertEqual(blocked.exception.code, "TASK_DRIFTED")
@@ -779,6 +783,127 @@ class BridgeTests(BridgeCase):
         single = self.tasks.get(tid, run_id="r3")
         self.assertEqual([run["run_id"] for run in single["runs"]], ["r3"])
         self.assertIsNone(single["next_runs_cursor"])
+
+    def test_run_once_reports_baseline_and_previous_next(self):
+        tid = self.tasks.create("基线", "OK", "09:15", "daily")["id"]
+        active = self.tasks.change(tid, "enable")
+        first = self.tasks.run_once(tid)
+        self.assertIsNone(first["baseline_run_id"])
+        self.assertEqual(first["previous_next_run_at"], active["next_run_at"])
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,result_success,created_at,updated_at)
+            VALUES('r-old',?,'ACCEPTED','[]',1,1,2)""", (tid,))
+        second = self.tasks.run_once(tid)
+        self.assertEqual(second["baseline_run_id"], "r-old")
+        self.assertEqual(second["previous_next_run_at"], first["next_run_at"])
+
+    def test_wait_returns_terminal_run_and_reports_timeout(self):
+        tid = self.tasks.create("等待", "OK", self.when)["id"]
+        self.tasks.change(tid, "enable")
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,result_success,created_at,updated_at)
+            VALUES('old',?,'ACCEPTED','[]',1,1,1)""", (tid,))
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,created_at,updated_at)
+            VALUES('fresh',?,'IN_PROGRESS','[]',20,20)""", (tid,))
+        partial = self.tasks.wait(tid, "old", timeout_seconds=0)
+        self.assertTrue(partial["found"])
+        self.assertFalse(partial["finished"])
+        self.assertTrue(partial["timed_out"])
+        self.assertEqual(partial["baseline_run_id"], "old")
+        self.assertEqual(partial["run"]["run_id"], "fresh")
+        self.db.execute("UPDATE automation_runs SET status='ACCEPTED',result_success=1 WHERE thread_id='fresh'")
+        done = self.tasks.wait(tid, "old", timeout_seconds=5)
+        self.assertTrue(done["found"])
+        self.assertTrue(done["finished"])
+        self.assertFalse(done["timed_out"])
+        self.assertEqual(done["run"]["run_id"], "fresh")
+        self.assertEqual(done["run"]["result_success"], 1)
+        self.assertLess(done["elapsed_seconds"], 5)
+        with self.assertRaises(BridgeError) as missing:
+            self.tasks.wait(tid, "nope", timeout_seconds=0)
+        self.assertEqual(missing.exception.code, "RUN_NOT_FOUND")
+        self.assertEqual(missing.exception.details["after_run_id"], "nope")
+        for timeout in (-1, 601, "10", True):
+            with self.subTest(timeout=timeout), self.assertRaises(BridgeError) as bad:
+                self.tasks.wait(tid, timeout_seconds=timeout)
+            self.assertEqual(bad.exception.code, "INVALID_ARGUMENT")
+
+    def test_runtime_exposes_used_credits(self):
+        tid = self.tasks.create("积分", "OK", self.when)["id"]
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,metadata_json,result_success,created_at,updated_at)
+            VALUES('run',?,'ACCEPTED','[]',?,1,1,2)""",
+                        (tid, json.dumps({"sessionId": "session", "runKind": "scheduled"})))
+        self.db.execute("""UPDATE sessions SET id='session',model='actual',thought_level='high',
+                           context_window=600000,is_background_automation=1,session_settings=?""",
+                        (json.dumps({"conversationTags": {"automationId": tid}}),))
+        self.db.execute("""INSERT INTO session_usage(session_id,used,size,credit_json)
+                           VALUES('session',123,600000,?)""",
+                        (json.dumps({"model-a": 1.5, "model-b": 2}),))
+        runtime = self.tasks.get(tid)["runs"][0]["runtime"]
+        self.assertEqual(runtime["used_credits"], 3.5)
+        self.assertEqual((runtime["used"], runtime["capacity"]), (123, 600000))
+        self.db.execute("UPDATE session_usage SET credit_json='{bad' WHERE session_id='session'")
+        broken = self.tasks.get(tid)["runs"][0]
+        self.assertNotIn("used_credits", broken["runtime"])
+        self.assertIn("credit_json", broken["parse_errors"])
+
+    def test_list_can_include_deleted_and_drifted(self):
+        live = self.tasks.create("正常", "OK", self.when)["id"]
+        drifted = self.tasks.create("漂移", "OK", self.when)["id"]
+        self.db.execute("UPDATE automations SET cwds='[]' WHERE id=?", (drifted,))
+        deleted = self.tasks.create("删除", "OK", self.when)["id"]
+        self.tasks.change(deleted, "delete")
+        default = self.tasks.list()
+        self.assertEqual([task["id"] for task in default["tasks"]], [live])
+        self.assertEqual(default["count"], 1)
+        self.assertFalse(default["tasks"][0]["deleted"])
+        self.assertFalse(default["tasks"][0]["drifted"])
+        with_deleted = self.tasks.list(include_deleted=True)
+        self.assertEqual({task["id"] for task in with_deleted["tasks"]}, {live, deleted})
+        self.assertEqual(with_deleted["count"], 2)
+        gone = next(task for task in with_deleted["tasks"] if task["id"] == deleted)
+        self.assertTrue(gone["deleted"])
+        self.assertIsNotNone(gone["deleted_at"])
+        with_drifted = self.tasks.list(include_drifted=True)
+        self.assertEqual({task["id"] for task in with_drifted["tasks"]}, {live, drifted})
+        bad = next(task for task in with_drifted["tasks"] if task["id"] == drifted)
+        self.assertTrue(bad["drifted"])
+        self.assertIn("工作目录", bad["drift_reason"])
+        both = self.tasks.list(include_deleted=True, include_drifted=True)
+        self.assertEqual(both["count"], 3)
+        self.assertEqual({task["id"] for task in both["tasks"]}, {live, drifted, deleted})
+        seen = []
+        cursor = None
+        while True:
+            page = self.tasks.list(limit=1, cursor=cursor, include_deleted=True, include_drifted=True)
+            seen += [task["id"] for task in page["tasks"]]
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        self.assertEqual(sorted(seen), sorted([live, drifted, deleted]))
+
+    def test_structured_details_for_schema_and_model_errors(self):
+        data = self.tasks.models("DeepSeek V4.1 Flash")
+        self.assertIn("bridge_defaults", data)
+        with self.assertRaises(BridgeError) as unknown:
+            self.tasks.models("no-such-model")
+        self.assertEqual(unknown.exception.code, "MODEL_UNKNOWN")
+        self.assertEqual(unknown.exception.details["model_id"], "no-such-model")
+        self.assertTrue(unknown.exception.details["available"])
+        with self.assertRaises(BridgeError) as effort:
+            self.tasks.create("模型详情", "OK", self.when, reasoning_effort="medium")
+        self.assertEqual(effort.exception.code, "INVALID_MODEL")
+        self.assertEqual(effort.exception.details["field"], "reasoning_effort")
+        self.assertIn("max", effort.exception.details["allowed"])
+        self.db.execute("ALTER TABLE automations DROP COLUMN reasoning_effort")
+        with self.assertRaises(BridgeError) as schema_error:
+            self.tasks.create("结构详情", "OK", self.when)
+        self.assertEqual(schema_error.exception.code, "SCHEMA_UNVERIFIED")
+        self.assertEqual(schema_error.exception.details,
+                         {"table": "automations", "problem": "missing_columns",
+                          "columns": ["reasoning_effort"]})
 
 
 if __name__ == "__main__":

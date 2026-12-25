@@ -21,7 +21,7 @@ async def connect(*args):
                                    cwd=str(HERE),
                                    env={**get_default_environment(), "LOCALAPPDATA": os.environ["LOCALAPPDATA"]})
     async with stdio_client(params) as (source, sink):
-        async with ClientSession(source, sink, read_timeout_seconds=timedelta(seconds=30)) as session:
+        async with ClientSession(source, sink, read_timeout_seconds=timedelta(seconds=660)) as session:
             await session.initialize()
             yield session
 
@@ -39,6 +39,8 @@ async def run():
     list_cmd = commands.add_parser("list")
     list_cmd.add_argument("--limit", type=int, default=50)
     list_cmd.add_argument("--cursor")
+    list_cmd.add_argument("--include-deleted", action=argparse.BooleanOptionalAction, default=False)
+    list_cmd.add_argument("--include-drifted", action=argparse.BooleanOptionalAction, default=False)
     commands.add_parser("doctor").add_argument("--deep", action="store_true")
     commands.add_parser("models").add_argument("--model-id")
     create = commands.add_parser("create", help="Create a PAUSED task")
@@ -70,9 +72,13 @@ async def run():
     for action in ("enable", "pause", "delete"):
         commands.add_parser(action).add_argument("task_id")
     commands.add_parser("run-once", help="Ask WorkBuddy for one immediate run").add_argument("task_id")
+    wait = commands.add_parser("wait", help="Wait for a run newer than a baseline to finish")
+    wait.add_argument("task_id")
+    wait.add_argument("--after-run-id")
+    wait.add_argument("--timeout-seconds", type=int, default=60)
     options = vars(parser.parse_args())
     action = options.pop("action")
-    args = [] if action in ("list", "get", "models", "doctor") else ["--write"]
+    args = [] if action in ("list", "get", "models", "doctor", "wait") else ["--write"]
     error = None
     async with connect("-m", "workbuddy_mcp.server", *args) as session:
         try:

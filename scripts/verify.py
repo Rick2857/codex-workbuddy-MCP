@@ -47,7 +47,7 @@ async def verify(tasks, args, live):
         tools = sorted(t.name for t in (await client.list_tools()).tools)
         require(tools == ["wb_configure", "wb_create", "wb_delete", "wb_doctor", "wb_enable",
                           "wb_get", "wb_list", "wb_models", "wb_pause", "wb_run_once",
-                          "wb_update"], "tools/list")
+                          "wb_update", "wb_wait"], "tools/list")
         initial = await call(client, "wb_list")
         record("mcp_initialized", version=initial["version"], live=live, tools=tools)
         require(initial["writable"], "not writable")
@@ -71,21 +71,22 @@ async def verify(tasks, args, live):
             require((await call(client, "wb_get", task_id=tid))["next_run_at"] == active["scheduled_at"], "next run")
             record("enabled_and_read_back", due=active["next_run_at"])
             if live:
+                baseline_run_id = readback["runs"][0]["run_id"] if readback["runs"] else None
                 limit = time.monotonic() + 600
-                previous = None
                 while time.monotonic() < limit:
-                    runs = (await call(client, "wb_get", task_id=tid, include_output=True))["runs"]
-                    if runs != previous:
-                        record("workbuddy_runs", runs=runs)
-                        previous = runs
-                    if runs and runs[0]["status"] not in ("IN_PROGRESS", "QUEUED"):
-                        if runs[0]["result_success"] is not None:
-                            break
+                    remaining = max(0, min(60, int(limit - time.monotonic())))
+                    waited = await call(client, "wb_wait", task_id=tid,
+                                        after_run_id=baseline_run_id, timeout_seconds=remaining)
+                    record("workbuddy_wait", **waited)
+                    if waited["finished"]:
+                        break
                     await asyncio.sleep(4)
+                runs = (await call(client, "wb_get", task_id=tid, include_output=True))["runs"]
+                record("workbuddy_runs", runs=runs)
                 proof = inspect_db(tasks, tid, marker)
                 record("independent_check", **proof)
                 require(len(proof["runs"]) == 1 and proof["runs"][0]["success"] == 1, "No successful WorkBuddy run")
-                require(runs[0]["kind"] == "scheduled" and runs[0].get("output", "").strip() == marker
+                require(runs and runs[0]["kind"] == "scheduled" and runs[0].get("output", "").strip() == marker
                         and proof["runs"][0]["marker_seen"], "Expected exact scheduled output")
             else:
                 early = await client.call_tool("wb_delete", {"task_id": tid})
@@ -129,10 +130,10 @@ async def main(live):
     tasks = Tasks()
     async with connect("server.py") as client:
         require({t.name for t in (await client.list_tools()).tools} == {"wb_doctor", "wb_get", "wb_list",
-                                                                        "wb_models"}, "readonly tools")
+                                                                        "wb_models", "wb_wait"}, "readonly tools")
         require(not (await call(client, "wb_list"))["writable"], "readonly server")
     if live:
-        await verify(tasks, ["scripts/verify.py", "--write"], True)
+        await verify(tasks, ["-m", "workbuddy_mcp.server", "--write"], True)
         return
     STATE.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="isolated-", dir=STATE) as tmp:
