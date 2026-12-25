@@ -29,6 +29,8 @@ class RunInfo(_Model):
     truncated: bool = False
     next_offset: int | None = None
     evidence: str | None = None
+    evidence_chars: int | None = None
+    evidence_truncated: bool = False
     runtime: RuntimeInfo | None = None
     parse_errors: list[str] | None = None
 
@@ -50,7 +52,10 @@ class TaskSummary(_Model):
 class TaskDetail(TaskSummary):
     prompt: str = ""
     cwd: str = ""
+    deleted: bool = False
+    deleted_at: str | None = None
     runs: list[RunInfo] = Field(default_factory=list)
+    next_runs_cursor: str | None = None
 
 
 class CreateResult(TaskSummary):
@@ -115,10 +120,20 @@ class ModelCheck(_Model):
     reason: str | None = None
 
 
+class DriftedTask(_Model):
+    id: str
+    name: str = ""
+    status: str | None = None
+    reason: str = ""
+
+
 class TaskCounts(_Model):
     owned: int = 0
     active: int = 0
     paused: int = 0
+    drifted: int = 0
+    drifted_active: int = 0
+    drifted_tasks: list[DriftedTask] = Field(default_factory=list)
 
 
 class BackupCheck(_Model):
@@ -149,6 +164,7 @@ class DoctorResult(_Model):
 
 __all__ = [
     "AccountCheck", "BackupCheck", "CreateResult", "DatabaseCheck", "DeleteResult", "DoctorResult",
+    "DriftedTask",
     "ListResult", "ModelCheck", "ProfileCheck", "RunInfo", "RuntimeInfo", "SchemaCheck",
     "TableCheck", "TaskCounts", "TaskDetail", "TaskSummary", "TriggerCheck", "VersionCheck",
 ]

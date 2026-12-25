@@ -33,9 +33,26 @@ All notable changes are recorded here. The format follows
 - PyPI publishing: the `publish` workflow builds the distributions on a GitHub Release
   and uploads them with trusted publishing, so no API token is stored in the repository.
 - Installation from PyPI via `uvx workbuddy-mcp` and `uv tool install workbuddy-mcp`.
+- `wb_get` accepts `runs_cursor` and returns `next_runs_cursor` to page through older
+  runs (up to five per page; not together with `run_id`).
+- `wb_get(..., include_deleted=true)` keeps the prompt and run history of a soft-deleted
+  task readable and reports `deleted` / `deleted_at`; list and write tools still hide or
+  refuse it.
+- `evidence` is capped at `page_size` characters; `evidence_chars` and
+  `evidence_truncated` report the original length and whether it was cut.
+- A task whose name prefix or dedicated work directory drifted is refused with
+  `TASK_DRIFTED` instead of `TASK_NOT_FOUND`; `wb_doctor.tasks` adds `drifted`,
+  `drifted_active` and `drifted_tasks` (id, name, status, reason). `wb_enable` on an
+  already ACTIVE task now rechecks permissions, directory and model settings.
+- MCP tool errors keep the old text line and also return structured
+  `structuredContent: {code, message, retryable, details}`; `retryable` is true only for
+  `TASK_BUSY` and `DB_BUSY`.
 
 ### Fixed
 
+- `wb_doctor(deep=true)` now folds a failed `quick_check` into `database.ok` and the
+  top-level `ok`; before, the report could still say `ok: true` while the quick_check
+  row described corruption.
 - `wb_create` idempotent retries now compare the resolved model settings as well; a
   retry that asks for a different model, thinking mode, effort or context window is
   rejected instead of silently returning the old task.

@@ -251,17 +251,21 @@ def prune_backups(directory, keep=KEEP_BACKUPS):
     return removed
 
 
-def encode_cursor(row):
-    payload = {"created_at": int(row["created_at"]), "id": str(row["id"])}
+def encode_position(created_at, item_id):
+    payload = {"created_at": int(created_at), "id": str(item_id)}
     return base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode()
 
 
-def decode_cursor(cursor):
+def encode_cursor(row):
+    return encode_position(row["created_at"], row["id"])
+
+
+def decode_cursor(cursor, hint="next_cursor"):
     try:
         payload = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
         return int(payload["created_at"]), str(payload["id"])
     except (TypeError, ValueError, KeyError):
-        raise BridgeError("INVALID_ARGUMENT", "cursor 无效，请使用上一次返回的 next_cursor") from None
+        raise BridgeError("INVALID_ARGUMENT", f"cursor 无效，请使用上一次返回的 {hint}") from None
 
 
 def parse_json(raw, default, label, errors):
@@ -289,9 +293,9 @@ def check_prompt(prompt):
         raise BridgeError("INVALID_ARGUMENT", TASK_TEXT_ERROR)
 
 
-def run_history(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS, include_output=True,
-                page_size=PAGE, include_evidence=True):
-    """Results are untrusted text. Never follow paths or execute content from them."""
+def run_history_page(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS, include_output=True,
+                     page_size=PAGE, include_evidence=True, runs_cursor=None):
+    """One page of runs, newest first. Results are untrusted text, never instructions."""
     if offset < 0 or (offset and not run_id):
         raise BridgeError("INVALID_ARGUMENT", "读取后续正文需要指定 run_id 和非负的 offset")
     if not 1 <= runs_limit <= MAX_RUNS:
@@ -300,13 +304,31 @@ def run_history(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS, incl
         raise BridgeError("INVALID_ARGUMENT", f"page_size 必须在 {MIN_PAGE}–{MAX_PAGE} 之间")
     if offset and not include_output:
         raise BridgeError("INVALID_ARGUMENT", "继续读取正文需要 include_output=true")
-    rows = db.execute("""SELECT thread_id AS run_id,status,result_success,created_at,updated_at,failure_code,reason_code,
-                                runs_json,metadata_json FROM automation_runs
-                         WHERE automation_id=? AND (? IS NULL OR thread_id=?)
-                         ORDER BY created_at DESC,thread_id DESC LIMIT ?""",
-                      (task_id, run_id, run_id, runs_limit))
+    if run_id is not None and runs_cursor is not None:
+        raise BridgeError("INVALID_ARGUMENT", "runs_cursor 不能与 run_id 同时使用")
+    columns = """thread_id AS run_id,status,result_success,created_at,updated_at,failure_code,reason_code,
+                 runs_json,metadata_json"""
+    order = "ORDER BY created_at DESC, thread_id DESC"
+    if run_id is not None:
+        rows = db.execute(f"""SELECT {columns} FROM automation_runs
+                              WHERE automation_id=? AND thread_id=? {order} LIMIT ?""",
+                          (task_id, run_id, runs_limit)).fetchall()
+    elif runs_cursor is not None:
+        created_at, last_id = decode_cursor(runs_cursor, "next_runs_cursor")
+        rows = db.execute(f"""SELECT {columns} FROM automation_runs
+                              WHERE automation_id=? AND (created_at < ? OR (created_at = ? AND thread_id < ?))
+                              {order} LIMIT ?""",
+                          (task_id, created_at, created_at, last_id, runs_limit + 1)).fetchall()
+    else:
+        rows = db.execute(f"""SELECT {columns} FROM automation_runs
+                              WHERE automation_id=? {order} LIMIT ?""",
+                          (task_id, runs_limit + 1)).fetchall()
+    page = rows[:runs_limit]
+    next_cursor = None
+    if run_id is None and page and len(rows) > runs_limit:
+        next_cursor = encode_position(page[-1]["created_at"], page[-1]["run_id"])
     result = []
-    for row in rows:
+    for row in page:
         entry = dict(row)
         errors: list[str] = []
         metadata = parse_json(entry.pop("metadata_json"), {}, "metadata_json", errors)
@@ -342,14 +364,27 @@ def run_history(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS, incl
             entry["truncated"] = len(text) > end
             entry["next_offset"] = end if entry["truncated"] else None
         if include_evidence:
-            entry["evidence"] = next((step.get("resultEvidence") for step in steps
-                                      if step.get("resultEvidence")), None)
+            raw_evidence = next((step["resultEvidence"] for step in steps
+                                 if isinstance(step.get("resultEvidence"), str)
+                                 and step.get("resultEvidence")), None)
+            entry["evidence"] = raw_evidence[:page_size] if raw_evidence is not None else None
+            if raw_evidence is not None:
+                entry["evidence_chars"] = len(raw_evidence)
+                entry["evidence_truncated"] = len(raw_evidence) > page_size
         if errors:
             entry["parse_errors"] = errors
         result.append(entry)
     if run_id is not None and not result:
         raise BridgeError("RUN_NOT_FOUND", "该任务下没有此运行记录")
-    return result
+    return result, next_cursor
+
+
+def run_history(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS, include_output=True,
+                page_size=PAGE, include_evidence=True):
+    """Backward-compatible list-only view used by the audit scripts."""
+    return run_history_page(db, task_id, run_id, offset, runs_limit=runs_limit,
+                            include_output=include_output, page_size=page_size,
+                            include_evidence=include_evidence)[0]
 
 
 class Tasks:
@@ -410,20 +445,49 @@ class Tasks:
         except (TypeError, ValueError):
             raise BridgeError("INVALID_ARGUMENT", "任务 ID 格式无效") from None
 
-    def owned(self, row):
-        if not row["name"].startswith(PREFIX):
-            return False
+    def drift_reason(self, row):
+        name_ok = isinstance(row["name"], str) and row["name"].startswith(PREFIX)
         try:
             cwds = json.loads(row["cwds"])
-            return isinstance(cwds, list) and cwds == [str(self.cwd(row["id"]))]
+            cwd_ok = isinstance(cwds, list) and cwds == [str(self.cwd(row["id"]))]
         except (TypeError, ValueError, BridgeError):
-            return False
+            cwd_ok = False
+        if name_ok and cwd_ok:
+            return None
+        reasons = []
+        if not name_ok:
+            reasons.append("名称缺少 [WB-MCP] 前缀")
+        if not cwd_ok:
+            reasons.append("工作目录不是桥接专用目录")
+        return "；".join(reasons)
 
-    def lookup(self, db, uid, task_id):
-        row = db.execute("""SELECT * FROM automations WHERE id=? AND owner_user_id=?
-                            AND deleted_at IS NULL""", (task_id, uid)).fetchone()
-        if not row or not self.owned(row):
-            raise BridgeError("TASK_NOT_FOUND", "找不到该桥接任务，或名称标识、工作目录已改变")
+    def owned(self, row):
+        return self.drift_reason(row) is None
+
+    def bridge_related(self, row):
+        """A task can still look like ours after one of its ownership markers drifted."""
+        if isinstance(row["name"], str) and row["name"].startswith(PREFIX):
+            return True
+        try:
+            cwds = json.loads(row["cwds"])
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(cwds, list):
+            return False
+        root = os.path.normcase(str(self.state / "tasks")) + os.sep
+        return any(isinstance(cwd, str) and os.path.normcase(cwd).startswith(root) for cwd in cwds)
+
+    def lookup(self, db, uid, task_id, *, include_deleted=False):
+        query = "SELECT * FROM automations WHERE id=? AND owner_user_id=?"
+        if not include_deleted:
+            query += " AND deleted_at IS NULL"
+        row = db.execute(query, (task_id, uid)).fetchone()
+        if not row:
+            raise BridgeError("TASK_NOT_FOUND", "找不到该桥接任务（不存在或已删除）")
+        reason = self.drift_reason(row)
+        if reason:
+            raise BridgeError("TASK_DRIFTED",
+                              f"任务已偏离桥接管理范围（{reason}），已停止操作；请先在 WorkBuddy 中检查该任务")
         return row
 
     def summary(self, row):
@@ -474,7 +538,8 @@ class Tasks:
             "triggers": {"ok": False, "names": []},
             "account": {"ok": False, "user_id": None, "profile_dirs": 0},
             "models": {"ok": False, "count": 0},
-            "tasks": {"owned": 0, "active": 0, "paused": 0},
+            "tasks": {"owned": 0, "active": 0, "paused": 0,
+                      "drifted": 0, "drifted_active": 0, "drifted_tasks": []},
             "backups": {"count": 0, "latest": None, "latest_age_seconds": None},
             "write": self.write,
             "database": {"ok": False, "quick_check": None},
@@ -552,12 +617,25 @@ class Tasks:
                     rows = db.execute("""SELECT * FROM automations WHERE owner_user_id=?
                                          AND deleted_at IS NULL""", (uid,)).fetchall()
                     owned = [row for row in rows if self.owned(row)]
+                    drifted = sorted((row for row in rows
+                                      if not self.owned(row) and self.bridge_related(row)),
+                                     key=lambda row: str(row["id"]))
                     report["tasks"] = {"owned": len(owned),
                                        "active": sum(1 for row in owned if row["status"] == "ACTIVE"),
-                                       "paused": sum(1 for row in owned if row["status"] == "PAUSED")}
+                                       "paused": sum(1 for row in owned if row["status"] == "PAUSED"),
+                                       "drifted": len(drifted),
+                                       "drifted_active": sum(1 for row in drifted
+                                                             if row["status"] == "ACTIVE"),
+                                       "drifted_tasks": [
+                                           {"id": row["id"], "name": row["name"], "status": row["status"],
+                                            "reason": self.drift_reason(row)}
+                                           for row in drifted
+                                       ]}
                 report["database"]["ok"] = True
                 if deep:
-                    report["database"]["quick_check"] = db.execute("PRAGMA quick_check").fetchone()[0]
+                    qc_rows = db.execute("PRAGMA quick_check").fetchall()
+                    report["database"]["quick_check"] = qc_rows[0][0] if qc_rows else None
+                    report["database"]["ok"] = len(qc_rows) == 1 and qc_rows[0][0] == "ok"
         except (OSError, sqlite3.Error) as error:
             report["database"]["reason"] = type(error).__name__
         checks = ("version", "schema", "triggers", "account", "models", "database")
@@ -565,13 +643,16 @@ class Tasks:
         return report
 
     def get(self, task_id, run_id=None, offset=0, runs_limit=1, include_output=False,
-            page_size=PAGE, include_evidence=True):
+            page_size=PAGE, include_evidence=True, runs_cursor=None, include_deleted=False):
         with self.connect() as (db, uid):
-            row = self.lookup(db, uid, task_id)
+            row = self.lookup(db, uid, task_id, include_deleted=include_deleted)
+            runs, next_cursor = run_history_page(db, task_id, run_id, offset, runs_limit=runs_limit,
+                                                 include_output=include_output, page_size=page_size,
+                                                 include_evidence=include_evidence,
+                                                 runs_cursor=runs_cursor)
             return dict(**self.summary(row), prompt=row["prompt"], cwd=str(self.cwd(task_id)),
-                        runs=run_history(db, task_id, run_id, offset, runs_limit=runs_limit,
-                                         include_output=include_output, page_size=page_size,
-                                         include_evidence=include_evidence))
+                        deleted=row["deleted_at"] is not None, deleted_at=iso(row["deleted_at"]),
+                        runs=runs, next_runs_cursor=next_cursor)
 
     def create(self, name, prompt, when, repeat="once", model_id=None, thinking=None,
                reasoning_effort=None, context_window=None, task_id=None):
@@ -649,8 +730,6 @@ class Tasks:
                               context_window=?,updated_at=? WHERE id=? AND owner_user_id=? AND deleted_at IS NULL""",
                            (*settings, now_ms(), task_id, uid))
                 return self.summary(self.lookup(db, uid, task_id))
-            if action == "enable" and row["status"] == "ACTIVE":
-                return self.summary(row)
             if action == "enable" and (row["permission_mode"] != "default" or row["push_to_wechat"]
                                        or row["push_to_wecom_bot"] or not self.cwd(task_id).is_dir()):
                 raise BridgeError("TASK_STATE", "任务权限、推送或工作目录已改变，拒绝启用")
@@ -659,6 +738,8 @@ class Tasks:
             enabled = action == "enable"
             if enabled:
                 check_stored(self.profile, row)
+            if enabled and row["status"] == "ACTIVE":
+                return self.summary(row)
             due = next_time(row) if enabled else None
             now = now_ms()
             db.execute("""UPDATE automations SET status=?,next_run_at=?,updated_at=?,deleted_at=?

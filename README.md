@@ -50,12 +50,12 @@ uv run --locked workbuddy-mcp-client list
 | --- | --- | --- |
 | `wb_models` | `models` | 查询可选模型、思考开关、推理强度、上下文档位和桥接默认值 |
 | `wb_list` | `list` | 分页列出本桥接管理的任务及服务读写模式 |
-| `wb_get` | `get` | 查看提示词、工作目录与最近运行概览；正文按需分页取回 |
-| `wb_doctor` | `doctor` | 自检版本、表结构、触发器、账号、模型清单、备份与任务数；`--deep` 额外做 quick_check |
+| `wb_get` | `get` | 查看提示词、工作目录与运行历史：正文/证据按预算分页截断，旧 run 用 `runs_cursor` 翻页，`include_deleted=true` 可读已软删除任务 |
+| `wb_doctor` | `doctor` | 自检版本、表结构、触发器、账号、模型清单、备份、任务数与漂移任务；`--deep` 的 quick_check 失败会计入 `ok` |
 | `wb_create` | `create` | 创建暂停的任务；传 `task_id` 可幂等重试 |
 | `wb_configure` | `configure` | 整体替换暂停任务的模型设置，保留排期和提示词 |
 | `wb_update` | `update` | 修改暂停任务的标题、提示词或排期 |
-| `wb_enable` | `enable` | 启用任务并计算下次执行时间 |
+| `wb_enable` | `enable` | 启用任务并计算下次执行时间；已 ACTIVE 也会复查权限、目录和模型设置 |
 | `wb_run_once` | `run-once` | 让已启用任务立即执行一次，会消耗积分 |
 | `wb_pause` | `pause` | 暂停后续排期 |
 | `wb_delete` | `delete` | 软删除已暂停任务，保留历史与文件 |
@@ -79,9 +79,9 @@ uv run --locked workbuddy-mcp-client list
 
 1. 保存返回的 `id`，用 `wb_get(task_id=...)` 核对提示词、时间和模型。新建任务为 `PAUSED`。
 2. 获得授权后调用 `wb_enable`，记录返回的 `next_run_at`。调用 `wb_create` 时可传入自己的 `task_id`（UUID）：字段完全相同时（包括解析后的模型设置）会返回原任务并把 `idempotent` 置为 `true`（新建时为 `false`），写入超时后可直接重试，不会重复创建；字段不同则拒绝。
-3. 后续会话可用 `wb_list` 找回 ID，再用 `wb_get` 取回结果。默认只返回最近 1 条运行且不含正文，先用 `output_chars` 判断有多少内容；需要正文时传 `include_output=true`，配合 `page_size`（400–20000，默认 4000）和 `runs_limit`（1–5）取回，续读时固定同一个 `task_id` 和 `run_id`，把 `next_offset` 传给 `offset`，直到返回空值。一次运行含多个子步骤时，`output` 是各步骤正文按顺序拼接的结果，`subrun_count` 给出步骤数。若 WorkBuddy 把某条记录写成无法解析的 JSON，该次运行仍会返回，并在 `parse_errors` 中列出字段名。
+3. 后续会话可用 `wb_list` 找回 ID，再用 `wb_get` 取回结果。默认只返回最近 1 条运行且不含正文，先用 `output_chars` 判断有多少内容；需要正文时传 `include_output=true`，配合 `page_size`（400–20000，默认 4000）和 `runs_limit`（1–5）取回，续读同一运行固定 `task_id` 和 `run_id`，把 `next_offset` 传给 `offset`，直到返回空值。要看更早的**其它运行**，把上一次返回的 `next_runs_cursor` 传给 `runs_cursor`（不能与 `run_id` 同时用），每页最多 5 条，直到 `next_runs_cursor` 为空。一次运行含多个子步骤时，`output` 是各步骤正文按顺序拼接的结果，`subrun_count` 给出步骤数。`evidence` 默认返回但最多 `page_size` 个字符，`evidence_chars` 是原长度、`evidence_truncated` 标明是否被截断，可用 `include_evidence=false` 完全关闭。若 WorkBuddy 把某条记录写成无法解析的 JSON，该次运行仍会返回，并在 `parse_errors` 中列出字段名。
 4. 改标题、提示词或排期用 `wb_update`（需先暂停，改排期要同时给 `when` 和 `repeat`），不必删了重建。想马上验证已启用任务，用 `wb_run_once`：它把 `next_run_at` 设为当前时间，由 WorkBuddy 轮询执行，会消耗积分，排期规则不变。
-5. 要停止任务，等排队或运行中的工作结束后先暂停，再按需软删除。停用 MCP 不会停止已排期的任务。
+5. 要停止任务，等排队或运行中的工作结束后先暂停，再按需软删除。停用 MCP 不会停止已排期的任务。软删除后 `wb_list` 和常规 `wb_get` 不再显示该任务；需要回看历史时用 `wb_get(task_id=..., include_deleted=true)`，返回的 `deleted=true`、`deleted_at` 标明状态，仍会列出 prompt 与运行记录，但不会因此恢复或启用它。
 
 ### 排期和模型
 
@@ -92,13 +92,21 @@ uv run --locked workbuddy-mcp-client list
 
 ## 错误码
 
-工具出错时返回的文本形如 `Error executing tool wb_get: TASK_NOT_FOUND: 找不到该桥接任务…`。前缀是稳定错误码，调用方可以据此分支，不必匹配中文描述：
+工具出错时返回 `isError: true`。为兼容旧调用，文本内容仍形如 `Error executing tool wb_get: TASK_NOT_FOUND: 找不到该桥接任务…`；同时结果带结构化 `structuredContent`：
 
-`INVALID_ARGUMENT`、`INVALID_SCHEDULE`、`INVALID_MODEL`、`MODEL_UNKNOWN`、`MODEL_CATALOG_UNAVAILABLE`、`MODEL_CATALOG_AMBIGUOUS`、`MODEL_CATALOG_EMPTY`、`TASK_NOT_FOUND`、`RUN_NOT_FOUND`、`TASK_STATE`、`TASK_BUSY`、`DB_BUSY`、`READ_ONLY`、`PROFILE_NOT_FOUND`、`SCHEMA_UNVERIFIED`、`ACCOUNT_MISMATCH`、`ACCOUNT_AMBIGUOUS`、`BACKUP_FAILED`。
+```json
+{"code": "TASK_NOT_FOUND", "message": "找不到该桥接任务…", "retryable": false, "details": {}}
+```
 
-`TASK_BUSY` 表示目标任务正在排队或运行；`DB_BUSY` 表示 SQLite 数据库正被其它写入方占用（例如 WorkBuddy 正在写入）。两者都可以稍后重试，但原因不同，不应混用。
+调用方应读取 `structuredContent.code`，不必解析文本或匹配中文描述：
 
-被拒绝时先调用 `wb_doctor`：它不会抛错，而是分别报告 WorkBuddy 版本（最近验证版本、实际值、是否已验证）、三张任务表的哈希与兼容状态（`mode` 为 `verified` / `compatible` / `incompatible`，不兼容时带原因）、触发器、账号、模型清单、数据库可读性、备份新鲜度和任务数；`deep=true` 会额外对数据库执行只读的 `quick_check`。
+`INVALID_ARGUMENT`、`INVALID_SCHEDULE`、`INVALID_MODEL`、`MODEL_UNKNOWN`、`MODEL_CATALOG_UNAVAILABLE`、`MODEL_CATALOG_AMBIGUOUS`、`MODEL_CATALOG_EMPTY`、`TASK_NOT_FOUND`、`TASK_DRIFTED`、`RUN_NOT_FOUND`、`TASK_STATE`、`TASK_BUSY`、`DB_BUSY`、`READ_ONLY`、`PROFILE_NOT_FOUND`、`SCHEMA_UNVERIFIED`、`ACCOUNT_MISMATCH`、`ACCOUNT_AMBIGUOUS`、`BACKUP_FAILED`。
+
+`retryable` 目前只对 `TASK_BUSY` 和 `DB_BUSY` 为 `true`。`TASK_BUSY` 表示目标任务正在排队或运行；`DB_BUSY` 表示 SQLite 数据库正被其它写入方占用（例如 WorkBuddy 正在写入）。两者都可以稍后重试，但原因不同，不应混用。
+
+`TASK_NOT_FOUND` 表示任务不存在或已被软删除；`TASK_DRIFTED` 表示任务仍属于本账号、尚未删除，但名称前缀或专用工作目录已被改动，桥接已停止读写它（详情在错误文本中说明）。这类任务不会被静默忽略：`wb_doctor.tasks.drifted` / `drifted_active` 给出数量，`wb_doctor.tasks.drifted_tasks` 列出 `id / name / status / reason`，便于在 WorkBuddy 中核对或恢复。
+
+被拒绝时先调用 `wb_doctor`：它不会抛错，而是分别报告 WorkBuddy 版本（最近验证版本、实际值、是否已验证）、三张任务表的哈希与兼容状态（`mode` 为 `verified` / `compatible` / `incompatible`，不兼容时带原因）、触发器、账号、模型清单、数据库可读性、备份新鲜度、任务数以及漂移任务（`tasks.drifted` / `drifted_active` / `drifted_tasks`）。`deep=true` 会额外对数据库执行只读的 `quick_check`；`quick_check` 不是 `"ok"`（或返回多行错误）时 `database.ok` 与顶层 `ok` 都会是 `false`。
 
 ### 版本兼容策略
 

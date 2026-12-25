@@ -65,6 +65,8 @@ async def run():
     get.add_argument("--include-output", action=argparse.BooleanOptionalAction, default=False)
     get.add_argument("--page-size", type=int, default=4000)
     get.add_argument("--include-evidence", action=argparse.BooleanOptionalAction, default=True)
+    get.add_argument("--runs-cursor", help="previous next_runs_cursor to read older runs")
+    get.add_argument("--include-deleted", action=argparse.BooleanOptionalAction, default=False)
     for action in ("enable", "pause", "delete"):
         commands.add_parser(action).add_argument("task_id")
     commands.add_parser("run-once", help="Ask WorkBuddy for one immediate run").add_argument("task_id")

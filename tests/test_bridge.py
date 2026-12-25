@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import patch
 
-from workbuddy_mcp.errors import BridgeError, BusyError, ReadOnlyError
+from workbuddy_mcp.errors import BridgeError, BusyError, ReadOnlyError, error_payload
 from workbuddy_mcp.tasks import VERSION, Tasks, check_schema, is_busy_error, schedule
 from .fixtures import BridgeCase, TABLES, model_fixture
 
@@ -637,6 +637,148 @@ class BridgeTests(BridgeCase):
         self.assertFalse(table["ok"])
         self.assertEqual(table["mode"], "incompatible")
         self.assertIn("required_extra", table["reason"])
+
+    def test_error_payload_shape(self):
+        invalid = error_payload(BridgeError("INVALID_ARGUMENT", "bad"))
+        self.assertEqual(invalid, {"code": "INVALID_ARGUMENT", "message": "bad",
+                                   "retryable": False, "details": {}})
+        busy = error_payload(BusyError("task busy"))
+        self.assertEqual(busy["code"], "TASK_BUSY")
+        self.assertTrue(busy["retryable"])
+        readonly = error_payload(ReadOnlyError("read only"))
+        self.assertEqual(readonly["code"], "READ_ONLY")
+        self.assertFalse(readonly["retryable"])
+
+    def test_doctor_deep_quick_check_failure_makes_report_not_ok(self):
+        self.tasks.create("坏索引", "OK", self.when)
+        self.db.execute("CREATE INDEX idx_checks ON automations(name)")
+        root = self.db.execute("SELECT rootpage FROM sqlite_master WHERE name='idx_checks'").fetchone()[0]
+        page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
+        self.db.close()
+        path = self.tasks.db_path
+        original = path.read_bytes()
+        try:
+            damaged = bytearray(original)
+            start = (root - 1) * page_size
+            damaged[start:start + 16] = b"\xff" * 16
+            path.write_bytes(bytes(damaged))
+            report = self.tasks.doctor(deep=True)
+            self.assertIsNotNone(report["database"]["quick_check"])
+            self.assertNotEqual(report["database"]["quick_check"], "ok")
+            self.assertFalse(report["database"]["ok"])
+            self.assertFalse(report["ok"])
+        finally:
+            path.write_bytes(original)
+
+    def test_evidence_is_capped_by_page_size(self):
+        tid = self.tasks.create("证据", "OK", self.when)["id"]
+        long_evidence = "E" * 5000
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,created_at,updated_at)
+            VALUES('e1',?,'ACCEPTED',?,1,2)""",
+                        (tid, json.dumps([{"output": "x", "resultEvidence": long_evidence}])))
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,created_at,updated_at)
+            VALUES('e2',?,'ACCEPTED',?,3,4)""", (tid, json.dumps([{"resultEvidence": 42}])))
+        default = self.tasks.get(tid)
+        self.assertIsNone(default["runs"][0]["evidence"])
+        capped = self.tasks.get(tid, run_id="e1", page_size=400, include_evidence=True)["runs"][0]
+        self.assertEqual(len(capped["evidence"]), 400)
+        self.assertEqual(capped["evidence_chars"], 5000)
+        self.assertTrue(capped["evidence_truncated"])
+        full = self.tasks.get(tid, run_id="e1", page_size=20000, include_evidence=True)["runs"][0]
+        self.assertEqual(full["evidence"], long_evidence)
+        self.assertEqual(full["evidence_chars"], 5000)
+        self.assertFalse(full["evidence_truncated"])
+        quiet = self.tasks.get(tid, run_id="e1", include_evidence=False)["runs"][0]
+        self.assertNotIn("evidence", quiet)
+        self.assertNotIn("evidence_chars", quiet)
+
+    def test_drifted_tasks_are_reported_and_refused(self):
+        tid = self.tasks.create("漂移", "OK", self.when)["id"]
+        self.tasks.change(tid, "enable")
+        self.db.execute("UPDATE automations SET cwds='[]' WHERE id=?", (tid,))
+        report = self.tasks.doctor()
+        self.assertEqual(report["tasks"]["owned"], 0)
+        self.assertEqual(report["tasks"]["drifted"], 1)
+        self.assertEqual(report["tasks"]["drifted_active"], 1)
+        self.assertEqual([task["id"] for task in report["tasks"]["drifted_tasks"]], [tid])
+        self.assertIn("工作目录", report["tasks"]["drifted_tasks"][0]["reason"])
+        self.assertTrue(report["ok"])
+        with self.assertRaises(BridgeError) as drifted:
+            self.tasks.get(tid)
+        self.assertEqual(drifted.exception.code, "TASK_DRIFTED")
+        with self.assertRaises(BridgeError) as blocked:
+            self.tasks.change(tid, "pause")
+        self.assertEqual(blocked.exception.code, "TASK_DRIFTED")
+        with self.assertRaises(BridgeError) as missing:
+            self.tasks.get(str(uuid.uuid4()))
+        self.assertEqual(missing.exception.code, "TASK_NOT_FOUND")
+        self.assertEqual(self.tasks.list()["tasks"], [])
+        renamed = self.tasks.create("改名", "OK", self.when)["id"]
+        self.db.execute("UPDATE automations SET name='用户改的名字' WHERE id=?", (renamed,))
+        report = self.tasks.doctor()
+        reasons = {task["id"]: task["reason"] for task in report["tasks"]["drifted_tasks"]}
+        self.assertEqual(set(reasons), {tid, renamed})
+        self.assertIn("名称缺少", reasons[renamed])
+        self.assertEqual(report["tasks"]["drifted_active"], 1)
+
+    def test_enable_rechecks_already_active_task(self):
+        tid = self.tasks.create("复查", "OK", self.when)["id"]
+        self.tasks.change(tid, "enable")
+        self.db.execute("UPDATE automations SET permission_mode='fullAccess' WHERE id=?", (tid,))
+        with self.assertRaises(BridgeError) as caught:
+            self.tasks.change(tid, "enable")
+        self.assertEqual(caught.exception.code, "TASK_STATE")
+        self.assertIn("权限", caught.exception.message)
+
+    def test_deleted_task_history_is_readable(self):
+        tid = self.tasks.create("历史", "旧提示词", self.when)["id"]
+        self.tasks.change(tid, "enable")
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,created_at,updated_at)
+            VALUES('old',?,'COMPLETED',?,1,2)""", (tid, json.dumps([{"output": "历史回复"}])))
+        self.tasks.change(tid, "pause")
+        self.tasks.change(tid, "delete")
+        with self.assertRaises(BridgeError) as gone:
+            self.tasks.get(tid)
+        self.assertEqual(gone.exception.code, "TASK_NOT_FOUND")
+        detail = self.tasks.get(tid, include_deleted=True, include_output=True)
+        self.assertTrue(detail["deleted"])
+        self.assertIsNotNone(detail["deleted_at"])
+        self.assertEqual(detail["prompt"], "旧提示词")
+        self.assertEqual([run["run_id"] for run in detail["runs"]], ["old"])
+        self.assertEqual(detail["runs"][0]["output"], "历史回复")
+        self.assertNotIn(tid, [task["id"] for task in self.tasks.list()["tasks"]])
+        with self.assertRaises(BridgeError) as closed:
+            self.tasks.change(tid, "pause")
+        self.assertEqual(closed.exception.code, "TASK_NOT_FOUND")
+
+    def test_older_runs_paginate_with_cursor(self):
+        tid = self.tasks.create("运行翻页", "OK", self.when)["id"]
+        for n in range(1, 8):
+            self.db.execute("""INSERT INTO automation_runs
+                (thread_id,automation_id,status,runs_json,created_at,updated_at)
+                VALUES(?,?,'ACCEPTED',?,?,?)""",
+                            (f"r{n}", tid, json.dumps([{"output": f"out{n}"}]), n * 10, n * 10))
+        first = self.tasks.get(tid, runs_limit=2, include_output=True)
+        self.assertEqual([run["run_id"] for run in first["runs"]], ["r7", "r6"])
+        cursor = first["next_runs_cursor"]
+        self.assertIsNotNone(cursor)
+        first_cursor = cursor
+        seen = [run["run_id"] for run in first["runs"]]
+        while cursor is not None:
+            page = self.tasks.get(tid, runs_limit=2, runs_cursor=cursor, include_output=True)
+            seen += [run["run_id"] for run in page["runs"]]
+            cursor = page["next_runs_cursor"]
+        self.assertEqual(seen, [f"r{n}" for n in range(7, 0, -1)])
+        with self.assertRaisesRegex(BridgeError, "next_runs_cursor"):
+            self.tasks.get(tid, runs_cursor="not-a-cursor")
+        with self.assertRaisesRegex(BridgeError, "run_id"):
+            self.tasks.get(tid, run_id="r3", runs_cursor=first_cursor)
+        single = self.tasks.get(tid, run_id="r3")
+        self.assertEqual([run["run_id"] for run in single["runs"]], ["r3"])
+        self.assertIsNone(single["next_runs_cursor"])
 
 
 if __name__ == "__main__":
