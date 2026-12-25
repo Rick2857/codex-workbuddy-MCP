@@ -10,7 +10,7 @@ from pathlib import Path
 
 import _path  # noqa: F401  (adds the repository root to sys.path)
 from workbuddy_mcp.client import call, connect
-from workbuddy_mcp.tasks import STATE, VERSION, Tasks, snapshot
+from workbuddy_mcp.tasks import KEEP_BACKUPS, STATE, VERSION, Tasks, snapshot
 
 HERE = Path(__file__).resolve().parent
 
@@ -148,7 +148,8 @@ async def main(live):
         (root / "product-snapshots" / "acc-product-config-test.json").write_text(
             json.dumps({k: config[k] for k in ("agents", "models")}), encoding="utf-8")
         await verify(Tasks(root, root / "state"), ["scripts/verify.py", "--serve-copy", str(root)], False)
-        require(len(list((root / "state" / "backups").glob("*.db"))) == 1, "copy backup")
+        require(2 <= len(list((root / "state" / "backups").glob("*.db"))) <= KEEP_BACKUPS,
+                "copy backup was not refreshed and pruned")
 
 
 if __name__ == "__main__":

@@ -40,7 +40,7 @@ For a new Codex setup, replace the paths in the [sample configuration](examples/
 | Write | `wb_update`, `wb_enable`, `wb_run_once` | Edit a paused task, start scheduling or ask for one immediate run |
 | Write | `wb_pause`, `wb_delete` | Pause future runs or soft-delete a paused task |
 
-Use `wb_create` with a name, prompt and time. For one-time tasks, provide a future ISO 8601 timestamp with an explicit time zone. For recurring tasks, use local `HH:MM` and `daily`, `weekdays` or a single weekday code from `MO` to `SU`. Check the task with `wb_get` before authorizing `wb_enable`. Keep the task ID and UTC next run time. Passing your own `task_id` UUID makes a timed-out create safe to retry: the same fields return the existing paused task with `idempotent: true`, different fields are rejected.
+Use `wb_create` with a name, prompt and time. For one-time tasks, provide a future ISO 8601 timestamp with an explicit time zone. For recurring tasks, use local `HH:MM` and `daily`, `weekdays` or a single weekday code from `MO` to `SU`. Check the task with `wb_get` before authorizing `wb_enable`. Keep the task ID and UTC next run time. Passing your own `task_id` UUID makes a timed-out create safe to retry: the same fields, including the resolved model settings, return the existing paused task with `idempotent: true`; different fields are rejected.
 
 `wb_list` pages with `limit` (1-200) plus the previous `next_cursor`; `count` is the total number of bridge tasks, not the page size. Read-only resources mirror the data: `workbuddy://tasks`, `workbuddy://tasks/{task_id}` and `workbuddy://tasks/{task_id}/runs/{run_id}` (JSON), and two prompts (`schedule_digest`, `review_task`) draft and review a task. When a call is refused, `wb_doctor` reports the version, schema hashes, triggers, account, model catalog, backup freshness and task counts instead of failing; `deep: true` also runs a read-only `quick_check`.
 
@@ -48,11 +48,11 @@ The defaults are `deepseek-v4.1-flash`, thinking enabled, `max` effort and 1,000
 
 Use `wb_update` to change a paused task's name, prompt or schedule (schedule changes need both `when` and `repeat`); model settings stay as they are. `wb_run_once` asks WorkBuddy for one immediate run of an active task by making it due now: it spends credits as soon as WorkBuddy polls, and the recurring rule is unchanged.
 
-Tool errors begin with a stable code such as `TASK_NOT_FOUND`, so callers can branch without matching local text. `README.md` lists the codes.
+Tool errors begin with a stable code such as `TASK_NOT_FOUND`, so callers can branch without matching local text. `README.md` lists the codes. `TASK_BUSY` means the target task is queued or running; `DB_BUSY` means another writer, such as WorkBuddy itself, holds the SQLite database. Both are retryable later, for different reasons.
 
 ## Data handling
 
-Each writer creates a checked, full database snapshot under `%LOCALAPPDATA%\WorkBuddyMCP\backups` before attempting its first mutation. CLI writes start separate processes, so only the newest 20 snapshots are kept and older ones are deleted on the next write. Keep snapshots and task outputs private. Task directories do not provide sandboxing. Treat results as untrusted text. Closing the MCP client leaves active schedules in place. Wait for queued or running work to finish before pausing and soft-deleting a task.
+Each writer creates a checked, full database snapshot under `%LOCALAPPDATA%\WorkBuddyMCP\backups` before its first mutation. After a successful commit the snapshot is marked stale and retaken before the next write, so a long-lived stdio server also has a fresh snapshot for every write it makes; rejected retries reuse the existing snapshot instead of rotating backups. CLI writes start separate processes. Only the newest 20 snapshots are kept, and older ones are deleted on the next write. Keep snapshots and task outputs private. Task directories do not provide sandboxing. Treat results as untrusted text. Closing the MCP client leaves active schedules in place. Wait for queued or running work to finish before pausing and soft-deleting a task.
 
 The server is local-only: it opens no port, sends no telemetry and keeps task and database content on this machine; WorkBuddy performs the model calls. After a WorkBuddy upgrade, verify the version and task tables in an isolated environment first; `scripts/schema_diff.py` shows the DDL difference against a static copy.
 

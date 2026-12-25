@@ -34,6 +34,22 @@ All notable changes are recorded here. The format follows
   and uploads them with trusted publishing, so no API token is stored in the repository.
 - Installation from PyPI via `uvx workbuddy-mcp` and `uv tool install workbuddy-mcp`.
 
+### Fixed
+
+- `wb_create` idempotent retries now compare the resolved model settings as well; a
+  retry that asks for a different model, thinking mode, effort or context window is
+  rejected instead of silently returning the old task.
+- `wb_doctor` reports a malformed local model catalog as `MODEL_CATALOG_UNAVAILABLE`
+  instead of raising a raw type error.
+- A locked SQLite database is reported as the stable, retryable `DB_BUSY` code instead
+  of a bare `sqlite3.OperationalError`.
+
+### Changed
+
+- A long-lived writer refreshes its checked database snapshot after each successful
+  commit, so the stdio server also has a fresh snapshot before later writes; rejected
+  retries reuse the existing snapshot.
+
 ## [0.1.0] - 2026-12-19
 
 First public release. The bridge targets WorkBuddy AI 5.12.5 on Windows and refuses to

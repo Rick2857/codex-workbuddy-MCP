@@ -78,7 +78,7 @@ uv run --locked workbuddy-mcp-client list
 ```
 
 1. 保存返回的 `id`，用 `wb_get(task_id=...)` 核对提示词、时间和模型。新建任务为 `PAUSED`。
-2. 获得授权后调用 `wb_enable`，记录返回的 `next_run_at`。调用 `wb_create` 时可传入自己的 `task_id`（UUID）：字段完全相同时会返回原任务并把 `idempotent` 置为 `true`（新建时为 `false`），写入超时后可直接重试，不会重复创建；字段不同则拒绝。
+2. 获得授权后调用 `wb_enable`，记录返回的 `next_run_at`。调用 `wb_create` 时可传入自己的 `task_id`（UUID）：字段完全相同时（包括解析后的模型设置）会返回原任务并把 `idempotent` 置为 `true`（新建时为 `false`），写入超时后可直接重试，不会重复创建；字段不同则拒绝。
 3. 后续会话可用 `wb_list` 找回 ID，再用 `wb_get` 取回结果。默认只返回最近 1 条运行且不含正文，先用 `output_chars` 判断有多少内容；需要正文时传 `include_output=true`，配合 `page_size`（400–20000，默认 4000）和 `runs_limit`（1–5）取回，续读时固定同一个 `task_id` 和 `run_id`，把 `next_offset` 传给 `offset`，直到返回空值。一次运行含多个子步骤时，`output` 是各步骤正文按顺序拼接的结果，`subrun_count` 给出步骤数。若 WorkBuddy 把某条记录写成无法解析的 JSON，该次运行仍会返回，并在 `parse_errors` 中列出字段名。
 4. 改标题、提示词或排期用 `wb_update`（需先暂停，改排期要同时给 `when` 和 `repeat`），不必删了重建。想马上验证已启用任务，用 `wb_run_once`：它把 `next_run_at` 设为当前时间，由 WorkBuddy 轮询执行，会消耗积分，排期规则不变。
 5. 要停止任务，等排队或运行中的工作结束后先暂停，再按需软删除。停用 MCP 不会停止已排期的任务。
@@ -94,7 +94,9 @@ uv run --locked workbuddy-mcp-client list
 
 工具出错时返回的文本形如 `Error executing tool wb_get: TASK_NOT_FOUND: 找不到该桥接任务…`。前缀是稳定错误码，调用方可以据此分支，不必匹配中文描述：
 
-`INVALID_ARGUMENT`、`INVALID_SCHEDULE`、`INVALID_MODEL`、`MODEL_UNKNOWN`、`MODEL_CATALOG_UNAVAILABLE`、`MODEL_CATALOG_AMBIGUOUS`、`MODEL_CATALOG_EMPTY`、`TASK_NOT_FOUND`、`RUN_NOT_FOUND`、`TASK_STATE`、`TASK_BUSY`、`READ_ONLY`、`PROFILE_NOT_FOUND`、`VERSION_UNVERIFIED`、`SCHEMA_UNVERIFIED`、`ACCOUNT_MISMATCH`、`ACCOUNT_AMBIGUOUS`、`BACKUP_FAILED`。
+`INVALID_ARGUMENT`、`INVALID_SCHEDULE`、`INVALID_MODEL`、`MODEL_UNKNOWN`、`MODEL_CATALOG_UNAVAILABLE`、`MODEL_CATALOG_AMBIGUOUS`、`MODEL_CATALOG_EMPTY`、`TASK_NOT_FOUND`、`RUN_NOT_FOUND`、`TASK_STATE`、`TASK_BUSY`、`DB_BUSY`、`READ_ONLY`、`PROFILE_NOT_FOUND`、`VERSION_UNVERIFIED`、`SCHEMA_UNVERIFIED`、`ACCOUNT_MISMATCH`、`ACCOUNT_AMBIGUOUS`、`BACKUP_FAILED`。
+
+`TASK_BUSY` 表示目标任务正在排队或运行；`DB_BUSY` 表示 SQLite 数据库正被其它写入方占用（例如 WorkBuddy 正在写入）。两者都可以稍后重试，但原因不同，不应混用。
 
 被拒绝时先调用 `wb_doctor`：它不会抛错，而是分别报告版本、表结构哈希、触发器、账号、模型清单、数据库可读性、备份新鲜度和任务数；`deep=true` 会额外对数据库执行只读的 `quick_check`。
 
@@ -110,7 +112,7 @@ uv run --locked workbuddy-mcp-client list
 
 ## 数据与恢复
 
-任务必须匹配账号、`[WB-MCP]` 前缀与专用目录。每个写入进程在首次尝试修改前创建并校验完整数据库快照。命令行每次写操作都会新建进程，因此备份只保留最近 20 份，更早的会在下次写入时删除。
+任务必须匹配账号、`[WB-MCP]` 前缀与专用目录。每次实际写入前都会先创建并校验一份完整数据库快照：写入进程首次尝试修改前拍一份，成功提交后标记为过期，下一次写入前重新拍摄。长驻的 MCP 服务因此每次写操作前都有一份新快照；被拒绝的重试会复用已有快照，不会反复轮换备份。备份只保留最近 20 份，更早的会在下次写入时删除。
 
 | 本地位置 | 内容 |
 | --- | --- |

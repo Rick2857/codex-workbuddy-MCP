@@ -34,6 +34,15 @@ TASK_TEXT_ERROR = "标题须为 1–80 个字符，提示词须为 1–8000 个�
 RULE_ERROR = "排期规则无法识别，请在 WorkBuddy 中检查该任务的排期"
 
 
+def is_busy_error(error: sqlite3.Error) -> bool:
+    """True when SQLite refused because another writer holds a lock."""
+    code = getattr(error, "sqlite_errorcode", None)
+    if isinstance(code, int) and code & 0xFF in (5, 6):  # SQLITE_BUSY, SQLITE_LOCKED
+        return True
+    message = str(error).lower()
+    return "locked" in message or "busy" in message
+
+
 def now_ms():
     return time.time_ns() // 1_000_000
 
@@ -281,25 +290,34 @@ class Tasks:
         if version != VERSION:
             raise BridgeError("VERSION_UNVERIFIED", f"未验证的 WorkBuddy 版本 {version}")
         uri = self.db_path.as_uri() + ("?mode=rw" if mutate else "?mode=ro")
-        with closing(sqlite3.connect(uri, uri=True, timeout=3, isolation_level=None)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA trusted_schema=OFF")
-            db.execute("PRAGMA foreign_keys=ON")
-            if mutate and not self.backup:
-                check_schema(db)
-                filename = f"before-{now_ms()}-{uuid.uuid4().hex[:8]}.db"
-                target = self.state / "backups" / filename
-                snapshot(db, target)
-                self.backup = target
-                prune_backups(target.parent)
-            with db:
-                db.execute("BEGIN IMMEDIATE" if mutate else "BEGIN")
-                check_schema(db)
-                uid = owner(db)
-                profiles = list(self.profile.glob("user-*-personal"))
-                if len(profiles) != 1 or profiles[0].name != f"user-{uid}-personal":
-                    raise BridgeError("ACCOUNT_MISMATCH", "个人账号目录与数据库不匹配")
-                yield db, uid
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=3, isolation_level=None)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("PRAGMA foreign_keys=ON")
+                if mutate and not self.backup:
+                    check_schema(db)
+                    filename = f"before-{now_ms()}-{uuid.uuid4().hex[:8]}.db"
+                    target = self.state / "backups" / filename
+                    snapshot(db, target)
+                    self.backup = target
+                    prune_backups(target.parent)
+                with db:
+                    db.execute("BEGIN IMMEDIATE" if mutate else "BEGIN")
+                    check_schema(db)
+                    uid = owner(db)
+                    profiles = list(self.profile.glob("user-*-personal"))
+                    if len(profiles) != 1 or profiles[0].name != f"user-{uid}-personal":
+                        raise BridgeError("ACCOUNT_MISMATCH", "个人账号目录与数据库不匹配")
+                    before_changes = db.total_changes
+                    yield db, uid
+                # A committed write needs a fresh snapshot next time; rejected attempts keep this one.
+                if mutate and db.total_changes != before_changes:
+                    self.backup = None
+        except sqlite3.Error as error:
+            if is_busy_error(error):
+                raise BusyError("WorkBuddy 数据库正忙（可能正在写入），请稍后重试", code="DB_BUSY") from error
+            raise
 
     def cwd(self, task_id):
         try:
@@ -388,11 +406,16 @@ class Tasks:
         if files:
             newest = files[-1]
             report["backups"]["latest"] = newest.name
-            report["backups"]["latest_age_seconds"] = max(0, int(time.time() - newest.stat().st_mtime))
+            try:
+                report["backups"]["latest_age_seconds"] = max(0, int(time.time() - newest.stat().st_mtime))
+            except OSError:
+                pass
         try:
             report["models"].update(ok=True, count=len(catalog(self.profile)))
         except BridgeError as error:
             report["models"]["reason"] = error.code
+        except Exception:  # A diagnostic probe must not abort the rest of the report.
+            report["models"]["reason"] = "MODEL_CATALOG_UNAVAILABLE"
         try:
             with closing(sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True, timeout=3,
                                      isolation_level=None)) as db:
@@ -469,9 +492,13 @@ class Tasks:
                     # only when every requested field matches, otherwise the ID is taken.
                     if existing["deleted_at"] is not None or not self.owned(existing):
                         raise BridgeError("INVALID_ARGUMENT", "task_id 已被其他任务占用")
+                    same_model = (
+                        existing["model_id"], bool(existing["model_is_thinking"]),
+                        existing["reasoning_effort"], existing["context_window"],
+                    ) == (model[0], bool(model[1]), model[2], model[3])
                     same = (existing["name"] == PREFIX + name.strip() and existing["prompt"] == prompt
                             and existing["status"] == "PAUSED" and existing["schedule_type"] == kind
-                            and existing["scheduled_at"] == at and existing["rrule"] == rule)
+                            and existing["scheduled_at"] == at and existing["rrule"] == rule and same_model)
                     if not same:
                         raise BridgeError("INVALID_ARGUMENT", "task_id 已被不同的任务占用，请换一个 UUID")
                     return dict(**self.summary(existing), idempotent=True)

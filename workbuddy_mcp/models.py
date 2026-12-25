@@ -1,6 +1,8 @@
 """Local WorkBuddy model choices, filtered like the 5.12.5 task scheduler."""
 import json
 import re
+from pathlib import Path
+from typing import Any, NoReturn
 
 from .errors import BridgeError
 
@@ -9,43 +11,112 @@ TASK_DEFAULTS = dict(model_id="deepseek-v4.1-flash", thinking=True,
                      reasoning_effort="max", context_window=1_000_000)
 
 
-def _capabilities(model):
-    reasoning = model.get("reasoning") or {}
-    only = bool(model.get("onlyReasoning"))
-    supports = only or bool(model.get("supportsReasoning") or reasoning.get("supportedEfforts"))
-    efforts = [v for v in reasoning.get("supportedEfforts", []) if v in EFFORTS]
-    window = model.get("contextWindow") or {}
+def _shape_error(detail: str) -> NoReturn:
+    raise BridgeError("MODEL_CATALOG_UNAVAILABLE",
+                      f"WorkBuddy 本地模型清单无法解析（{detail}），请重新启动客户端后重试")
+
+
+def _object(value: Any, detail: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        _shape_error(f"{detail} 不是对象")
+    return value
+
+
+def _list(value: Any, detail: str) -> list[Any]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        _shape_error(f"{detail} 不是列表")
+    return value
+
+
+def _capabilities(model: dict[str, Any]) -> dict[str, Any]:
+    model_id = model["id"]
+    name = model.get("name", model_id)
+    if not isinstance(name, str):
+        _shape_error(f"{model_id}.name")
+    reasoning_value = model.get("reasoning")
+    reasoning = {} if reasoning_value is None else _object(reasoning_value, f"{model_id}.reasoning")
+    only = model.get("onlyReasoning", False)
+    if not isinstance(only, bool):
+        _shape_error(f"{model_id}.onlyReasoning")
+    declared = model.get("supportsReasoning")
+    if declared is not None and not isinstance(declared, bool):
+        _shape_error(f"{model_id}.supportsReasoning")
+    raw_efforts = _list(reasoning.get("supportedEfforts"), f"{model_id}.reasoning.supportedEfforts")
+    efforts = [v for v in raw_efforts if isinstance(v, str) and v in EFFORTS]
+    supports = only or bool(declared) or bool(raw_efforts)
+    disable = reasoning.get("canDisableThinking")
+    if disable is not None and not isinstance(disable, bool):
+        _shape_error(f"{model_id}.reasoning.canDisableThinking")
+    default_effort = reasoning.get("defaultEffort")
+    if default_effort is not None and not isinstance(default_effort, str):
+        _shape_error(f"{model_id}.reasoning.defaultEffort")
+    window_value = model.get("contextWindow")
+    window = {} if window_value is None else _object(window_value, f"{model_id}.contextWindow")
     maximum = model.get("maxInputTokens")
-    sizes = sorted({n for n in window.get("supportedLengths", [])
+    if maximum is not None and (type(maximum) is not int or maximum <= 0):
+        _shape_error(f"{model_id}.maxInputTokens")
+    raw_sizes = _list(window.get("supportedLengths"), f"{model_id}.contextWindow.supportedLengths")
+    sizes = sorted({n for n in raw_sizes
                     if type(n) is int and n > 0 and (maximum is None or n <= maximum)})
     # WorkBuddy accepts an override only when the model has multiple valid presets.
     windows = sizes if len(sizes) >= 2 else []
     default = window.get("defaultLength")
-    return dict(model_id=model["id"], name=model.get("name", model["id"]),
+    if default is not None and type(default) is not int:
+        _shape_error(f"{model_id}.contextWindow.defaultLength")
+    return dict(model_id=model_id, name=name,
                 supports_thinking=supports,
-                can_disable_thinking=supports and not only and reasoning.get("canDisableThinking") is not False,
-                reasoning_efforts=efforts, default_effort=reasoning.get("defaultEffort"),
+                can_disable_thinking=supports and not only and disable is not False,
+                reasoning_efforts=efforts, default_effort=default_effort,
                 context_windows=windows,
                 default_window=default if default in windows else (windows[0] if windows else maximum))
 
 
-def catalog(profile):
+def catalog(profile: Path) -> dict[str, dict[str, Any]]:
     directory = profile / "product-snapshots"
-    file = max(directory.glob("acc-product-config*.json"), key=lambda f: f.stat().st_mtime_ns, default=None)
+    try:
+        file = max(directory.glob("acc-product-config*.json"), key=lambda f: f.stat().st_mtime_ns, default=None)
+    except OSError:
+        file = None
     if file is None:
         raise BridgeError("MODEL_CATALOG_UNAVAILABLE",
                           "未找到 WorkBuddy 本地模型清单，请启动并登录客户端后重试")
     try:
         config = json.loads(file.read_text(encoding="utf-8-sig"))
-        agents = [a for a in config["agents"] if {"cli", "default"}.issubset(a.get("tags", []))]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError):
         raise BridgeError("MODEL_CATALOG_UNAVAILABLE",
                           "WorkBuddy 本地模型清单无法解析，请重新启动客户端后重试") from None
+    config = _object(config, "顶层")
+    raw_agents = config.get("agents")
+    if not isinstance(raw_agents, list):
+        _shape_error("agents 不是列表")
+    agents: list[dict[str, Any]] = []
+    for raw in raw_agents:
+        agent = _object(raw, "agents 条目")
+        tags = agent.get("tags", [])
+        if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+            _shape_error("agents[].tags 不是字符串列表")
+        if {"cli", "default"}.issubset(tags):
+            agents.append(agent)
     if len(agents) != 1 or not agents[0].get("models"):
         raise BridgeError("MODEL_CATALOG_AMBIGUOUS", "无法确定 WorkBuddy 默认任务代理的模型清单")
-    allowed = set(agents[0]["models"])
-    models = {m["id"]: _capabilities(m) for m in config["models"]
-              if m.get("id") in allowed and not m.get("disabled") and m.get("supportsToolCall") is not False}
+    allowed_values = agents[0]["models"]
+    if not isinstance(allowed_values, list) or not all(isinstance(item, str) for item in allowed_values):
+        _shape_error("agents[].models 不是字符串列表")
+    allowed = set(allowed_values)
+    raw_models = config.get("models")
+    if not isinstance(raw_models, list):
+        _shape_error("models 不是列表")
+    models: dict[str, dict[str, Any]] = {}
+    for raw in raw_models:
+        entry = _object(raw, "models 条目")
+        model_id = entry.get("id")
+        if not isinstance(model_id, str) or model_id not in allowed:
+            continue
+        if entry.get("disabled") or entry.get("supportsToolCall") is False:
+            continue
+        models[model_id] = _capabilities(entry)
     if not models:
         raise BridgeError("MODEL_CATALOG_EMPTY", "本机任务模型清单为空")
     return models

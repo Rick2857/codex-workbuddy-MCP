@@ -9,20 +9,27 @@ from typing import Any
 from unittest.mock import patch
 
 from workbuddy_mcp.errors import BridgeError, BusyError, ReadOnlyError
-from workbuddy_mcp.tasks import VERSION, Tasks, check_schema, schedule
+from workbuddy_mcp.tasks import VERSION, Tasks, check_schema, is_busy_error, schedule
 from .fixtures import BridgeCase, model_fixture
 
 
 class BridgeTests(BridgeCase):
-    def test_backup_is_checked_and_precedes_first_write(self):
+    def test_backup_is_checked_and_precedes_each_write(self):
         row = self.tasks.create("备份", "OK", self.when)
         self.tasks.change(row["id"], "enable")
         backups = list((self.tasks.state / "backups").glob("*.db"))
-        self.assertEqual(backups, [self.tasks.backup])
-        with closing(sqlite3.connect(backups[0].as_uri() + "?mode=ro", uri=True)) as db:
-            check_schema(db)
-            self.assertEqual(db.execute("PRAGMA quick_check").fetchone(), ("ok",))
-            self.assertEqual(db.execute("SELECT count(*) FROM automations").fetchone(), (0,))
+        self.assertEqual(len(backups), 2)
+        counts = []
+        for path in backups:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                check_schema(db)
+                self.assertEqual(db.execute("PRAGMA quick_check").fetchone(), ("ok",))
+                counts.append(db.execute("SELECT count(*) FROM automations").fetchone()[0])
+                if counts[-1]:
+                    self.assertEqual(db.execute("SELECT status FROM automations").fetchone(), ("PAUSED",))
+        # The first snapshot predates the insert, the second one predates the enable.
+        self.assertEqual(sorted(counts), [0, 1])
+        self.assertIsNone(self.tasks.backup)
 
     def test_unknown_version_or_trigger_stops_writes(self):
         launch = self.root / "last-launch.json"
@@ -183,16 +190,24 @@ class BridgeTests(BridgeCase):
     def test_old_backups_are_pruned(self):
         directory = self.tasks.state / "backups"
         directory.mkdir(parents=True)
+        fake = []
         for n in range(25):
-            (directory / f"before-{n:05d}-{uuid.uuid4().hex[:8]}.db").write_bytes(b"")
+            path = directory / f"before-{n:05d}-{uuid.uuid4().hex[:8]}.db"
+            path.write_bytes(b"")
+            fake.append(path.name)
         (directory / "keep-me.txt").write_text("not a snapshot", encoding="utf-8")
         self.tasks.create("修剪", "OK", self.when)
         names = sorted(path.name for path in directory.glob("before-*.db"))
         self.assertEqual(len(names), 20)
-        assert self.tasks.backup is not None
-        self.assertIn(self.tasks.backup.name, names)
+        self.assertIsNone(self.tasks.backup)
         for n in range(6):
             self.assertEqual(list(directory.glob(f"before-{n:05d}-*.db")), [])
+        fresh = sorted(set(names) - set(fake))
+        self.assertEqual(len(fresh), 1)
+        self.assertRegex(fresh[0], r"^before-\d{13}-[0-9a-f]{8}\.db$")
+        with closing(sqlite3.connect((directory / fresh[0]).as_uri() + "?mode=ro", uri=True)) as db:
+            check_schema(db)
+            self.assertEqual(db.execute("PRAGMA quick_check").fetchone(), ("ok",))
         self.assertTrue((directory / "keep-me.txt").exists())
 
     def test_update_changes_text_and_schedule(self):
@@ -258,6 +273,14 @@ class BridgeTests(BridgeCase):
         again = self.tasks.create("幂等", "OK", self.when, task_id=fixed)
         self.assertTrue(again["idempotent"])
         self.assertEqual(self.db.execute("SELECT count(*) FROM automations").fetchone(), (1,))
+        normalized = self.tasks.create("幂等", "OK", self.when, task_id=fixed,
+                                       model_id="DeepSeek V4.1 Flash", reasoning_effort="max",
+                                       context_window="1m")
+        self.assertTrue(normalized["idempotent"])
+        for changed in (dict(model_id="switchable"), dict(reasoning_effort="low"),
+                        dict(context_window="600K")):
+            with self.subTest(changed=changed), self.assertRaisesRegex(BridgeError, "不同"):
+                self.tasks.create("幂等", "OK", self.when, task_id=fixed, **changed)
         with self.assertRaisesRegex(BridgeError, "不同"):
             self.tasks.create("幂等", "改了", self.when, task_id=fixed)
         with self.assertRaisesRegex(BridgeError, "UUID"):
@@ -324,6 +347,32 @@ class BridgeTests(BridgeCase):
         self.assertTrue(report["models"]["ok"])
         self.assertEqual(report["tasks"]["owned"], 0)
 
+    def test_doctor_reports_malformed_model_catalog(self):
+        catalog = self.root / "product-snapshots" / "acc-product-config-test.json"
+        agents = [dict(tags=["default", "cli"], models=["broken"])]
+        cases = (
+            ("reasoning", dict(agents=agents, models=[dict(id="broken", reasoning=True)])),
+            ("contextWindow", dict(agents=agents, models=[dict(id="broken", contextWindow=True)])),
+            ("supportedLengths", dict(agents=agents, models=[
+                dict(id="broken", contextWindow=dict(supportedLengths="1M"))])),
+            ("maxInputTokens", dict(agents=agents, models=[dict(id="broken", maxInputTokens="1000000")])),
+            ("agents", dict(agents="not-a-list", models=[dict(id="broken")])),
+        )
+        for label, config in cases:
+            with self.subTest(label=label):
+                catalog.write_text(json.dumps(config), encoding="utf-8")
+                report = self.tasks.doctor()
+                self.assertFalse(report["ok"])
+                self.assertFalse(report["models"]["ok"])
+                self.assertEqual(report["models"]["reason"], "MODEL_CATALOG_UNAVAILABLE")
+                with self.assertRaises(BridgeError) as caught:
+                    self.tasks.models()
+                self.assertEqual(caught.exception.code, "MODEL_CATALOG_UNAVAILABLE")
+        with patch("workbuddy_mcp.tasks.catalog", side_effect=RuntimeError("unexpected")):
+            report = self.tasks.doctor()
+        self.assertFalse(report["models"]["ok"])
+        self.assertEqual(report["models"]["reason"], "MODEL_CATALOG_UNAVAILABLE")
+
     def test_list_pages_with_cursor(self):
         ids = [self.tasks.create(f"分页{n}", "OK", self.when)["id"] for n in range(6)]
         first = self.tasks.list(limit=2)
@@ -357,6 +406,62 @@ class BridgeTests(BridgeCase):
         self.db.execute("INSERT INTO automation_runtime_state(automation_id,running) VALUES(?,1)", (tid,))
         with self.assertRaises(RuntimeError):
             self.tasks.change(tid, "delete")
+
+    def test_database_lock_is_reported_as_db_busy(self):
+        tid = self.tasks.create("锁", "OK", self.when)["id"]
+        locker = sqlite3.connect(self.tasks.db_path, isolation_level=None)
+        try:
+            locker.execute("BEGIN IMMEDIATE")
+            with self.assertRaises(BusyError) as caught:
+                self.tasks.update(tid, prompt="锁住时不能写")
+        finally:
+            locker.execute("ROLLBACK")
+            locker.close()
+        self.assertEqual(caught.exception.code, "DB_BUSY")
+        self.assertTrue(str(caught.exception).startswith("DB_BUSY: "))
+        self.assertEqual(self.tasks.get(tid)["prompt"], "OK")
+        self.tasks.update(tid, prompt="解锁后写入")
+        self.assertEqual(self.tasks.get(tid)["prompt"], "解锁后写入")
+
+    def test_busy_error_detection_ignores_other_sqlite_failures(self):
+        self.assertTrue(is_busy_error(sqlite3.OperationalError("database is locked")))
+        self.assertTrue(is_busy_error(sqlite3.OperationalError("database table is locked")))
+        self.assertTrue(is_busy_error(sqlite3.OperationalError("database is busy")))
+        self.assertFalse(is_busy_error(sqlite3.OperationalError("no such table: automations")))
+
+    def test_long_lived_writer_refreshes_backup_before_each_write(self):
+        directory = self.tasks.state / "backups"
+
+        def backups():
+            return list(directory.glob("before-*.db"))
+
+        def newest_state(task_id):
+            newest = max(backups(), key=lambda path: path.stat().st_mtime_ns)
+            with closing(sqlite3.connect(newest.as_uri() + "?mode=ro", uri=True)) as db:
+                return db.execute("SELECT prompt,status FROM automations WHERE id=?", (task_id,)).fetchone()
+
+        tid = self.tasks.create("长驻", "v1", self.when)["id"]
+        self.assertEqual(len(backups()), 1)
+        self.assertIsNone(newest_state(tid))  # the first snapshot predates the insert
+        self.tasks.update(tid, prompt="v2")
+        self.assertEqual(newest_state(tid), ("v1", "PAUSED"))
+        self.tasks.change(tid, "enable")
+        self.assertEqual(newest_state(tid), ("v2", "PAUSED"))
+        self.assertEqual(len(backups()), 3)
+        self.assertIsNone(self.tasks.backup)
+        with self.assertRaises(BridgeError) as rejected:
+            self.tasks.update(tid, prompt="不能写入")
+        self.assertEqual(rejected.exception.code, "TASK_STATE")
+        self.assertEqual(len(backups()), 4)
+        self.assertEqual(newest_state(tid), ("v2", "ACTIVE"))
+        with self.assertRaises(BridgeError) as again:
+            self.tasks.update(tid, prompt="还是不能写入")
+        self.assertEqual(again.exception.code, "TASK_STATE")
+        self.assertEqual(len(backups()), 4)  # a rejected retry reuses the snapshot
+        self.tasks.change(tid, "pause")
+        self.assertEqual(len(backups()), 4)
+        self.assertEqual(newest_state(tid), ("v2", "ACTIVE"))  # captured before the pause
+        self.assertIsNone(self.tasks.backup)
 
     def test_bridge_defaults_and_per_task_overrides(self):
         expected = dict(model_id="deepseek-v4.1-flash", thinking=True, reasoning_effort="max",

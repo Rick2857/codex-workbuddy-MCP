@@ -11,7 +11,7 @@ class BridgeError(ValueError):
 
 
 class BusyError(RuntimeError):
-    """The untouched WorkBuddy task is queued or running."""
+    """The task is queued or running (TASK_BUSY), or the database is locked (DB_BUSY)."""
 
     def __init__(self, message: str, code: str = "TASK_BUSY"):
         super().__init__(f"{code}: {message}")
