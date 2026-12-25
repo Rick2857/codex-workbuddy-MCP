@@ -74,6 +74,7 @@ class VersionCheck(_Model):
     expected: str = ""
     actual: str | None = None
     ok: bool = False
+    verified: bool = False
     reason: str | None = None
 
 
@@ -81,6 +82,8 @@ class TableCheck(_Model):
     ok: bool = False
     actual: str | None = None
     expected: str = ""
+    mode: str | None = None
+    reason: str | None = None
 
 
 class SchemaCheck(_Model):

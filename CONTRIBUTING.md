@@ -17,8 +17,9 @@ stricter than a typical library.
 ## Development setup
 
 Requires Windows 10 or newer, Python 3.10+ and [uv](https://docs.astral.sh/uv/).
-WorkBuddy AI 5.12.5 must be installed and signed in only for the optional manual
-checks; the default test suite does not need it.
+WorkBuddy AI must be installed and signed in only for the optional manual checks; the
+project was verified with 5.12.5 and 5.13.4, and other versions are accepted when the
+tables the bridge relies on remain compatible. The default test suite does not need it.
 
 ```powershell
 uv sync --locked --python 3.10
@@ -57,16 +58,20 @@ afterwards.
 
 ## Changing schema assumptions
 
-The bridge refuses to operate when the WorkBuddy version or the task-table DDL does
-not match the hashes in `tasks.py`. That is deliberate; do not loosen it to make a
-local test pass.
+The WorkBuddy version string is diagnostic. The bridge refuses to operate when the
+tables, columns, declared-type affinities or INSERT constraints it relies on become
+incompatible, or when `automations` has a trigger. The hashes in `SCHEMA` are a fast
+path for verified layouts; other layouts go through `check_table_columns`, which
+accepts additive nullable/defaulted columns but nothing that breaks the bridge's SQL.
+Keep those refusals strict; do not loosen them to make a local test pass.
 
 1. Capture a static copy of the database from the new version.
-2. Run `python scripts/schema_diff.py <copy> --baseline <old-copy>` and review the DDL
-   diff.
-3. Update `VERSION` and `SCHEMA` only together with a test that keeps failing closed
-   on a mismatched table or an unexpected trigger.
-4. Note the version change in `CHANGELOG.md` and in the README compatibility section.
+2. Run `python scripts/schema_diff.py <copy> --baseline <old-copy>`. It prints the DDL
+   diff and whether the bridge accepts the copy as a verified hash or compatible drift.
+3. Add a newly verified layout's hash to `SCHEMA` (and its version to
+   `VERIFIED_VERSIONS`) only together with tests that keep failing closed on a missing
+   required column, type drift, a new required column without a default, and a trigger.
+4. Note the change in `CHANGELOG.md` and in the README version policy section.
 
 ## Pull requests
 

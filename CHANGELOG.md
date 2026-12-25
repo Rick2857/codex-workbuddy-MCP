@@ -49,6 +49,18 @@ All notable changes are recorded here. The format follows
 - A long-lived writer refreshes its checked database snapshot after each successful
   commit, so the stdio server also has a fresh snapshot before later writes; rejected
   retries reuse the existing snapshot.
+- The WorkBuddy version string is now diagnostic instead of a gate: 5.13.4 works with the
+  existing verified task-table hashes and needs no code change. `VERIFIED_VERSIONS`
+  records 5.12.5 and 5.13.4; `wb_doctor.version` gains `verified`.
+- When a task-table DDL hash is not verified, schema validation falls back to a
+  capability contract: required columns, declared-type affinity and INSERT constraints
+  are checked, and columns used from `sessions`, `spaces` and `session_usage` are always
+  checked. Additive nullable or defaulted columns are accepted; missing columns, type
+  drift, new required columns without a default and task-table triggers are still
+  refused. `wb_doctor` table entries gain `mode` (`verified`/`compatible`/`incompatible`)
+  and `reason`; `scripts/schema_diff.py` reports the same acceptance decision.
+- `VERSION_UNVERIFIED` is no longer emitted; a missing or unreadable `last-launch.json`
+  remains `PROFILE_NOT_FOUND`.
 
 ## [0.1.0] - 2026-12-19
 

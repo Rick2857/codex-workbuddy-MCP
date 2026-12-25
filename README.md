@@ -9,7 +9,7 @@
 用 Codex 等本地 MCP 客户端给 WorkBuddy 安排任务，在后续会话中查询排期、取回执行结果和核对模型参数。服务通过 stdio 通信，无需操作桌面或监听端口。任务由运行中的 WorkBuddy 执行，关闭 MCP 客户端不会撤销排期。
 
 > **适用范围与免责声明**
-> 本项目是非官方的第三方适配器，与 WorkBuddy、腾讯及其关联公司没有隶属、赞助或背书关系。它直接读写 Windows 上 WorkBuddy AI 5.12.5 的本地 SQLite 数据库，仅支持单个个人账号；未知版本、任务表结构变化或账号不匹配时会拒绝操作。启用任务可能消耗积分。使用前请自行核对 WorkBuddy 的产品协议与授权范围，账号、数据与费用风险由使用者承担。
+> 本项目是非官方的第三方适配器，与 WorkBuddy、腾讯及其关联公司没有隶属、赞助或背书关系。它直接读写 Windows 上 WorkBuddy AI（已验证 5.12.5 与 5.13.4）的本地 SQLite 数据库，仅支持单个个人账号；桥接实际使用的表、列、类型或插入约束不兼容，或触发器、账号不匹配时会拒绝操作。版本号本身不再是门禁，详见下方「版本兼容策略」。启用任务可能消耗积分。使用前请自行核对 WorkBuddy 的产品协议与授权范围，账号、数据与费用风险由使用者承担。
 
 ## 快速开始
 
@@ -94,11 +94,18 @@ uv run --locked workbuddy-mcp-client list
 
 工具出错时返回的文本形如 `Error executing tool wb_get: TASK_NOT_FOUND: 找不到该桥接任务…`。前缀是稳定错误码，调用方可以据此分支，不必匹配中文描述：
 
-`INVALID_ARGUMENT`、`INVALID_SCHEDULE`、`INVALID_MODEL`、`MODEL_UNKNOWN`、`MODEL_CATALOG_UNAVAILABLE`、`MODEL_CATALOG_AMBIGUOUS`、`MODEL_CATALOG_EMPTY`、`TASK_NOT_FOUND`、`RUN_NOT_FOUND`、`TASK_STATE`、`TASK_BUSY`、`DB_BUSY`、`READ_ONLY`、`PROFILE_NOT_FOUND`、`VERSION_UNVERIFIED`、`SCHEMA_UNVERIFIED`、`ACCOUNT_MISMATCH`、`ACCOUNT_AMBIGUOUS`、`BACKUP_FAILED`。
+`INVALID_ARGUMENT`、`INVALID_SCHEDULE`、`INVALID_MODEL`、`MODEL_UNKNOWN`、`MODEL_CATALOG_UNAVAILABLE`、`MODEL_CATALOG_AMBIGUOUS`、`MODEL_CATALOG_EMPTY`、`TASK_NOT_FOUND`、`RUN_NOT_FOUND`、`TASK_STATE`、`TASK_BUSY`、`DB_BUSY`、`READ_ONLY`、`PROFILE_NOT_FOUND`、`SCHEMA_UNVERIFIED`、`ACCOUNT_MISMATCH`、`ACCOUNT_AMBIGUOUS`、`BACKUP_FAILED`。
 
 `TASK_BUSY` 表示目标任务正在排队或运行；`DB_BUSY` 表示 SQLite 数据库正被其它写入方占用（例如 WorkBuddy 正在写入）。两者都可以稍后重试，但原因不同，不应混用。
 
-被拒绝时先调用 `wb_doctor`：它不会抛错，而是分别报告版本、表结构哈希、触发器、账号、模型清单、数据库可读性、备份新鲜度和任务数；`deep=true` 会额外对数据库执行只读的 `quick_check`。
+被拒绝时先调用 `wb_doctor`：它不会抛错，而是分别报告 WorkBuddy 版本（最近验证版本、实际值、是否已验证）、三张任务表的哈希与兼容状态（`mode` 为 `verified` / `compatible` / `incompatible`，不兼容时带原因）、触发器、账号、模型清单、数据库可读性、备份新鲜度和任务数；`deep=true` 会额外对数据库执行只读的 `quick_check`。
+
+### 版本兼容策略
+
+- WorkBuddy 的版本号只用于诊断，不再是读取或写入的门禁。`wb_list.version` 与本仓库的 `VERSION` 是最近验证过的 WorkBuddy 版本；`wb_doctor.version` 给出 `actual`（实际版本）、`expected`（最近验证版本）与 `verified`（实际版本是否在已验证列表 5.12.5、5.13.4 中）。版本号未验证不影响工具可用。
+- 真正的门禁是数据库能力：三张任务表的已验证 DDL 哈希命中时直接通过；哈希不一致时核对桥接实际使用的列是否存在、声明类型亲和性是否兼容，以及 `automations` 是否有新增的、没有默认值的必填列（否则桥接的 INSERT 会缺值）。`sessions`、`spaces`、`session_usage` 中用到的列总是同样核对。新增可空列或带默认值的列会被视为兼容（`wb_doctor` 的 `schema.tables[].mode` 为 `compatible`），无需改代码。
+- 若缺少必需列、声明类型不兼容、新增无默认值的必填列，或 `automations` 上出现触发器，仍会以 `SCHEMA_UNVERIFIED` 拒绝；`wb_doctor` 的 `schema.tables[].reason` 或 `schema.reason` 会给出具体列名或原因，`mode` 为 `incompatible`。
+- 自动兼容只覆盖结构。若新版 WorkBuddy 改变了状态取值、排期语义等行为而表结构看起来兼容，桥接无法自动发现。升级后建议先调用 `wb_doctor`，重要操作先在隔离副本上用 `scripts/verify.py` 验证。
 
 ## 参与贡献
 
@@ -122,4 +129,4 @@ uv run --locked workbuddy-mcp-client list
 
 本服务不联网：不监听端口、不上报遥测、不收集任务或数据库内容，模型推理由 WorkBuddy 自己完成。专用目录不提供安全隔离。请将模型返回内容当作不可信数据，避免将密钥写入提示词、日志或命令行。只读工具也可能把提示词和正文返回给调用方。不要提交真实数据库、模型清单或审计记录。
 
-通常只需暂停和软删除目标任务。若数据异常，先停止写入并保存现状。不要在客户端运行中覆盖数据库，恢复旧快照可能丢失后续记录。升级 WorkBuddy 后请先在隔离环境复验版本和表结构，可用 `scripts/schema_diff.py` 对比新版本的表结构差异。
+通常只需暂停和软删除目标任务。若数据异常，先停止写入并保存现状。不要在客户端运行中覆盖数据库，恢复旧快照可能丢失后续记录。升级 WorkBuddy 后先调用 `wb_doctor`：若只是新增可空/带默认值的列会自动兼容；若出现 `incompatible`，按 `reason` 查看缺少的列或约束，也可以用 `scripts/schema_diff.py <静态副本>` 对比新旧表结构差异。即使结构兼容，重要操作也建议先在隔离副本上验证行为。

@@ -1,4 +1,4 @@
-"""The schema drift helper refuses the live database and reports unverified DDL."""
+"""The schema drift helper refuses the live database and reports what the bridge accepts."""
 import subprocess
 import sys
 import unittest
@@ -21,17 +21,26 @@ class SchemaDiffTests(BridgeCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("拒绝读取运行中的数据库", result.stdout + result.stderr)
 
-    def test_synthetic_copy_reports_mismatch(self):
+    def test_synthetic_copy_reports_compatible_drift(self):
         result = self.run_tool(self.tasks.db_path)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("DIFF", result.stdout)
+        self.assertIn("compatible", result.stdout)
+        self.assertIn("bridge ACCEPTS", result.stdout)
         for table in ("automations", "automation_runs", "automation_runtime_state"):
             self.assertIn(table, result.stdout)
 
     def test_baseline_diff_against_itself(self):
         result = self.run_tool(self.tasks.db_path, "--baseline", self.tasks.db_path)
         self.assertIn("(no DDL change)", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_incompatible_copy_is_refused(self):
+        self.db.execute("ALTER TABLE automations DROP COLUMN reasoning_effort")
+        result = self.run_tool(self.tasks.db_path)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("refused", result.stdout)
+        self.assertIn("reasoning_effort", result.stdout)
 
 
 if __name__ == "__main__":

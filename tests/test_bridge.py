@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from workbuddy_mcp.errors import BridgeError, BusyError, ReadOnlyError
 from workbuddy_mcp.tasks import VERSION, Tasks, check_schema, is_busy_error, schedule
-from .fixtures import BridgeCase, model_fixture
+from .fixtures import BridgeCase, TABLES, model_fixture
 
 
 class BridgeTests(BridgeCase):
@@ -31,18 +31,21 @@ class BridgeTests(BridgeCase):
         self.assertEqual(sorted(counts), [0, 1])
         self.assertIsNone(self.tasks.backup)
 
-    def test_unknown_version_or_trigger_stops_writes(self):
+    def test_unverified_version_is_diagnostic_and_trigger_stops_writes(self):
         launch = self.root / "last-launch.json"
-        original = launch.read_text()
-        launch.write_text(json.dumps({"version": "unknown"}))
-        with self.assertRaisesRegex(ValueError, "版本"):
-            self.tasks.create("版本", "OK", self.when)
-        launch.write_text(original)
+        launch.write_text(json.dumps({"version": "9.9.9"}))
+        created = self.tasks.create("版本", "OK", self.when)
+        self.assertEqual(created["status"], "PAUSED")
+        report = self.tasks.doctor()
+        self.assertEqual(report["version"]["actual"], "9.9.9")
+        self.assertTrue(report["version"]["ok"])
+        self.assertFalse(report["version"]["verified"])
+        self.assertTrue(report["schema"]["ok"])
+        self.assertTrue(report["ok"])
         self.db.execute("CREATE TRIGGER unexpected AFTER INSERT ON automations BEGIN SELECT 1; END")
         with self.assertRaisesRegex(ValueError, "触发器"):
             self.tasks.create("触发器", "OK", self.when)
-        self.assertIsNone(self.tasks.backup)
-        self.assertEqual(self.db.execute("SELECT count(*) FROM automations").fetchone(), (0,))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM automations").fetchone(), (1,))
 
     def test_runtime_requires_matching_background_session(self):
         tid = self.tasks.create("运行参数", "OK", self.when)["id"]
@@ -315,9 +318,11 @@ class BridgeTests(BridgeCase):
     def test_doctor_reports_readiness(self):
         report = self.tasks.doctor(deep=True)
         self.assertTrue(report["ok"])
-        self.assertEqual(report["version"], {"expected": VERSION, "actual": VERSION, "ok": True})
+        self.assertEqual(report["version"],
+                         {"expected": VERSION, "actual": VERSION, "ok": True, "verified": True})
         self.assertTrue(report["schema"]["ok"])
         self.assertIn("automations", report["schema"]["tables"])
+        self.assertEqual(report["schema"]["tables"]["automations"]["mode"], "verified")
         self.assertTrue(report["triggers"]["ok"])
         self.assertTrue(report["account"]["ok"])
         self.assertEqual(report["account"]["profile_dirs"], 1)
@@ -336,9 +341,14 @@ class BridgeTests(BridgeCase):
         self.db.execute("INSERT INTO spaces VALUES(?)", (str(uuid.uuid4()),))
         report = self.tasks.doctor()
         self.assertFalse(report["ok"])
-        self.assertFalse(report["version"]["ok"])
+        self.assertTrue(report["version"]["ok"])
+        self.assertFalse(report["version"]["verified"])
         self.assertEqual(report["version"]["actual"], "9.9.9")
-        self.assertEqual(report["schema"]["tables"]["automations"]["ok"], False)
+        table = report["schema"]["tables"]["automations"]
+        self.assertTrue(table["ok"])
+        self.assertEqual(table["mode"], "compatible")
+        self.assertNotEqual(table["actual"], table["expected"])
+        self.assertTrue(report["schema"]["ok"])
         self.assertFalse(report["triggers"]["ok"])
         self.assertEqual(report["triggers"]["names"], ["surprise"])
         self.assertFalse(report["account"]["ok"])
@@ -346,6 +356,46 @@ class BridgeTests(BridgeCase):
         self.assertIsNone(report["database"]["quick_check"])
         self.assertTrue(report["models"]["ok"])
         self.assertEqual(report["tasks"]["owned"], 0)
+
+    def test_doctor_reports_incompatible_schema(self):
+        self.tasks.create("体检", "OK", self.when)
+        self.db.execute("ALTER TABLE automations DROP COLUMN reasoning_effort")
+        report = self.tasks.doctor()
+        table = report["schema"]["tables"]["automations"]
+        self.assertFalse(table["ok"])
+        self.assertEqual(table["mode"], "incompatible")
+        self.assertIn("reasoning_effort", table["reason"])
+        self.assertFalse(report["schema"]["ok"])
+        self.assertFalse(report["ok"])
+        with self.assertRaises(BridgeError) as caught:
+            self.tasks.list()
+        self.assertEqual(caught.exception.code, "SCHEMA_UNVERIFIED")
+        self.assertIn("缺少列", caught.exception.message)
+
+    def test_doctor_reports_dependency_column_drift(self):
+        self.tasks.create("依赖", "OK", self.when)
+        self.db.execute("ALTER TABLE sessions DROP COLUMN thought_level")
+        report = self.tasks.doctor()
+        self.assertFalse(report["schema"]["ok"])
+        self.assertIn("thought_level", report["schema"]["reason"])
+        self.assertFalse(report["ok"])
+        with self.assertRaises(BridgeError) as caught:
+            self.tasks.list()
+        self.assertEqual(caught.exception.code, "SCHEMA_UNVERIFIED")
+        self.assertIn("thought_level", caught.exception.message)
+
+    def test_schema_type_drift_is_refused(self):
+        self.db.execute("ALTER TABLE automations DROP COLUMN context_window")
+        self.db.execute("ALTER TABLE automations ADD COLUMN context_window TEXT")
+        with self.assertRaises(BridgeError) as caught:
+            self.tasks.create("类型", "OK", self.when)
+        self.assertEqual(caught.exception.code, "SCHEMA_UNVERIFIED")
+        self.assertIn("context_window", caught.exception.message)
+        self.assertIn("需要 INTEGER", caught.exception.message)
+        report = self.tasks.doctor()
+        table = report["schema"]["tables"]["automations"]
+        self.assertEqual(table["mode"], "incompatible")
+        self.assertIn("context_window", table["reason"])
 
     def test_doctor_reports_malformed_model_catalog(self):
         catalog = self.root / "product-snapshots" / "acc-product-config-test.json"
@@ -548,7 +598,7 @@ class BridgeTests(BridgeCase):
         with self.assertRaises(ValueError):
             self.tasks.get(tid, offset=4000)
 
-    def test_fail_closed(self):
+    def test_additive_columns_are_accepted_and_missing_columns_refused(self):
         with self.assertRaises(PermissionError):
             Tasks(self.root).create("测试", "OK", self.when)
         self.db.execute("INSERT INTO spaces VALUES(?)", (str(uuid.uuid4()),))
@@ -556,9 +606,37 @@ class BridgeTests(BridgeCase):
             self.tasks.create("测试", "OK", self.when)
         self.db.execute("DELETE FROM spaces")
         self.db.execute("ALTER TABLE automations ADD COLUMN unknown_field INTEGER")
-        with self.assertRaises(ValueError):
-            self.tasks.create("测试", "OK", self.when)
-        self.assertEqual(self.db.execute("SELECT count(*) FROM automations").fetchone()[0], 0)
+        self.db.execute("ALTER TABLE automations ADD COLUMN later_default TEXT NOT NULL DEFAULT ''")
+        row = self.tasks.create("测试", "OK", self.when)
+        self.assertEqual(row["status"], "PAUSED")
+        report = self.tasks.doctor()
+        table = report["schema"]["tables"]["automations"]
+        self.assertTrue(table["ok"])
+        self.assertEqual(table["mode"], "compatible")
+        self.assertTrue(report["ok"])
+        self.db.execute("ALTER TABLE automations DROP COLUMN reasoning_effort")
+        with self.assertRaises(BridgeError) as missing:
+            self.tasks.create("缺列", "OK", self.when)
+        self.assertEqual(missing.exception.code, "SCHEMA_UNVERIFIED")
+        self.assertIn("reasoning_effort", missing.exception.message)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM automations").fetchone()[0], 1)
+
+    def test_new_required_column_without_default_is_refused(self):
+        self.db.execute("DROP TABLE automations")
+        ddl = TABLES["automations"].replace(
+            "push_to_wecom_bot INTEGER DEFAULT 0)",
+            "push_to_wecom_bot INTEGER DEFAULT 0, required_extra TEXT NOT NULL)")
+        self.db.execute(ddl)
+        with self.assertRaises(BridgeError) as caught:
+            self.tasks.create("必填列", "OK", self.when)
+        self.assertEqual(caught.exception.code, "SCHEMA_UNVERIFIED")
+        self.assertIn("必填列", caught.exception.message)
+        self.assertIn("required_extra", caught.exception.message)
+        report = self.tasks.doctor()
+        table = report["schema"]["tables"]["automations"]
+        self.assertFalse(table["ok"])
+        self.assertEqual(table["mode"], "incompatible")
+        self.assertIn("required_extra", table["reason"])
 
 
 if __name__ == "__main__":

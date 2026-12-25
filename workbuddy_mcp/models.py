@@ -1,4 +1,4 @@
-"""Local WorkBuddy model choices, filtered like the 5.12.5 task scheduler."""
+"""Local WorkBuddy model choices, filtered like the WorkBuddy task scheduler."""
 import json
 import re
 from pathlib import Path

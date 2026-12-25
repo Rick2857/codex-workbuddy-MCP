@@ -25,7 +25,8 @@ def serve(tasks: Tasks):
             "Report the task ID and next_run_at. wb_get returns runs without their text unless "
             "include_output is set. wb_run_once asks WorkBuddy for an immediate run and may spend "
             "credits. Use wb_doctor when a call is rejected so the reason is reported instead of "
-            "guessed. "
+            "guessed. A newer WorkBuddy version is accepted while the tables it relies on stay "
+            "compatible; wb_doctor reports version.verified and schema.tables[].mode. "
             "WorkBuddy must be running for local execution. A scheduled task may spend credits."
         ),
     )
@@ -62,10 +63,11 @@ def serve(tasks: Tasks):
 
     @mcp.tool(annotations=read)
     def wb_doctor(deep: StrictBool = False) -> DoctorResult:
-        """Report readiness instead of failing: WorkBuddy version expected/actual, task-table
-        schema hashes, trigger presence, account matching, model catalog, backup freshness and
-        owned task counts. deep adds a PRAGMA quick_check of the database. Use it first when any
-        other tool is rejected."""
+        """Report readiness instead of failing: latest verified vs actual WorkBuddy version and
+        whether the actual version is verified, per-table schema state (verified DDL hash or
+        compatible additive drift, with a reason when incompatible), trigger presence, account
+        matching, model catalog, backup freshness and owned task counts. deep adds a PRAGMA
+        quick_check of the database. Use it first when any other tool is rejected."""
         return cast(DoctorResult, tasks.doctor(deep))
 
     if tasks.write:
