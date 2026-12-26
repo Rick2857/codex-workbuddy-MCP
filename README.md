@@ -13,7 +13,7 @@
 
 ## 快速开始
 
-从 PyPI 安装（首个 GitHub Release 发布后可用）：
+从 PyPI 安装：
 
 ```powershell
 uvx workbuddy-mcp                 # 直接启动 stdio 服务

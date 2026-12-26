@@ -13,7 +13,7 @@ An open-source, unofficial stdio server for local WorkBuddy AI scheduled tasks o
 
 ## Setup
 
-Install from PyPI once the first GitHub Release is published:
+Install from PyPI:
 
 ```powershell
 uvx workbuddy-mcp                 # start the stdio server
