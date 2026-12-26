@@ -6,6 +6,19 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-26
+
+### Changed
+
+- Rename the distribution to `codex-workbuddy-mcp` so the PyPI project matches the
+  repository and trusted-publisher configuration. Add `codex-workbuddy-mcp` and
+  `codex-workbuddy-mcp-client` console scripts; keep `workbuddy-mcp` /
+  `workbuddy-mcp-client` as backward-compatible aliases. The import package stays
+  `workbuddy_mcp`.
+- Update installation instructions and the publish workflow's PyPI environment URL to
+  the new project name; point the issue-template security/contributing links at the
+  current repository name.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

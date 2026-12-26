@@ -16,8 +16,8 @@
 从 PyPI 安装：
 
 ```powershell
-uvx workbuddy-mcp                 # 直接启动 stdio 服务
-uv tool install workbuddy-mcp     # 安装 workbuddy-mcp 与 workbuddy-mcp-client
+uvx codex-workbuddy-mcp                 # 直接启动 stdio 服务
+uv tool install codex-workbuddy-mcp     # 安装 codex-workbuddy-mcp 与 codex-workbuddy-mcp-client
 ```
 
 发布由 `.github/workflows/publish.yml` 在创建 GitHub Release 时自动构建并上传（PyPI trusted publishing，仓库不保存令牌）。也可以直接从源码使用：在仓库根目录用 PowerShell 和 uv 安装。以下命令只创建项目内的虚拟环境并运行隔离测试，不注册服务，不读取日常任务。
@@ -30,11 +30,11 @@ uv run --locked python -X utf8 -m unittest -v
 要查询本机数据，先启动并登录 WorkBuddy，再运行以下只读命令。
 
 ```powershell
-uv run --locked workbuddy-mcp-client models
-uv run --locked workbuddy-mcp-client list
+uv run --locked codex-workbuddy-mcp-client models
+uv run --locked codex-workbuddy-mcp-client list
 ```
 
-也可以从仓库根目录运行 `uvx --from . workbuddy-mcp` 启动 stdio 服务，等待 MCP 客户端连接。日常使用建议让客户端直接启动本项目的虚拟环境，避免启动时重新解析依赖。
+也可以从仓库根目录运行 `uvx --from . codex-workbuddy-mcp` 启动 stdio 服务，等待 MCP 客户端连接。日常使用建议让客户端直接启动本项目的虚拟环境，避免启动时重新解析依赖。旧的命令名 `workbuddy-mcp` / `workbuddy-mcp-client` 仍作为兼容别名保留。
 
 ### 接入 Codex
 

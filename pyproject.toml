@@ -1,6 +1,6 @@
 [project]
-name = "workbuddy-mcp"
-version = "0.2.0"
+name = "codex-workbuddy-mcp"
+version = "0.2.1"
 description = "Local stdio MCP bridge for WorkBuddy AI scheduled tasks on Windows"
 readme = "README.md"
 license = "MIT"
@@ -32,6 +32,9 @@ Changelog = "https://github.com/Rick2857/codex-workbuddy-MCP/blob/main/CHANGELOG
 Security = "https://github.com/Rick2857/codex-workbuddy-MCP/blob/main/SECURITY.md"
 
 [project.scripts]
+codex-workbuddy-mcp = "workbuddy_mcp.server:main"
+codex-workbuddy-mcp-client = "workbuddy_mcp.client:main"
+# Backward-compatible command aliases from the 0.2.0 distribution name.
 workbuddy-mcp = "workbuddy_mcp.server:main"
 workbuddy-mcp-client = "workbuddy_mcp.client:main"
 
@@ -40,6 +43,7 @@ requires = ["uv_build>=0.13.7,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
+module-name = "workbuddy_mcp"
 module-root = ""
 
 [dependency-groups]

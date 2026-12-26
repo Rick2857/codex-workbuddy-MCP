@@ -16,8 +16,8 @@ An open-source, unofficial stdio server for local WorkBuddy AI scheduled tasks o
 Install from PyPI:
 
 ```powershell
-uvx workbuddy-mcp                 # start the stdio server
-uv tool install workbuddy-mcp     # installs workbuddy-mcp and workbuddy-mcp-client
+uvx codex-workbuddy-mcp                 # start the stdio server
+uv tool install codex-workbuddy-mcp     # installs codex-workbuddy-mcp and codex-workbuddy-mcp-client
 ```
 
 The publish workflow (`.github/workflows/publish.yml`) builds and uploads the distributions when a GitHub Release is published, using PyPI trusted publishing; the repository stores no token. You can also use the project from source. Run these commands in the repository root in PowerShell with uv installed.
@@ -27,7 +27,7 @@ uv sync --locked --python 3.10
 uv run --locked python -X utf8 -m unittest -v
 ```
 
-The tests use disposable profiles by default. To inspect local data after signing in, use `uv run --locked workbuddy-mcp-client models` and `uv run --locked workbuddy-mcp-client list`. The stdio server can also be started with `uvx --from . workbuddy-mcp`; day-to-day clients should launch the project virtual environment directly so startup does not re-resolve dependencies.
+The tests use disposable profiles by default. To inspect local data after signing in, use `uv run --locked codex-workbuddy-mcp-client models` and `uv run --locked codex-workbuddy-mcp-client list`. The stdio server can also be started with `uvx --from . codex-workbuddy-mcp`; day-to-day clients should launch the project virtual environment directly so startup does not re-resolve dependencies. The old command names `workbuddy-mcp` and `workbuddy-mcp-client` remain as compatibility aliases.
 
 For a new Codex setup, replace the paths in the [sample configuration](examples/codex.example.toml) and add the block to your Codex user configuration. The example only exposes read tools. Add `'--write'` after the server script path in the argument list to allow changes, then check the tool list in a new session. Different server names under the same Windows account still share the same WorkBuddy data. Keep write access for trusted clients only.
 
