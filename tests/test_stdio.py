@@ -42,6 +42,9 @@ class StdioTests(BridgeCase):
                                                             "when": "not-a-date"})
             self.assertTrue(bad_when.isError)
             self.assertEqual(bad_when.structuredContent["code"], "INVALID_SCHEDULE")
+            no_task = await client.call_tool("wb_enable", {"task_id": str(uuid.uuid4())})
+            self.assertTrue(no_task.isError)
+            self.assertEqual(no_task.structuredContent["code"], "TASK_NOT_FOUND")
             defaults = (await call(client, "wb_models"))["bridge_defaults"]
             task = await call(client, "wb_create", name="中文测试", prompt="仅回答 OK", when=self.when)
             self.assertEqual({k: task[k] for k in defaults}, defaults)
@@ -176,6 +179,19 @@ class StdioTests(BridgeCase):
                             for entry in entries))
         self.assertTrue(all("time" in entry and "outcome" in entry for entry in entries))
         self.assertNotIn("仅回答 OK", json.dumps(entries, ensure_ascii=False))
+        enable_entries = [entry for entry in entries if entry["tool"] == "wb_enable"]
+        self.assertTrue(any(entry.get("confirmation") == "argument" and entry.get("confirmed") is True
+                            for entry in enable_entries))
+        self.assertTrue(any(entry.get("confirmation") == "required" and entry.get("confirmed") is False
+                            and entry.get("code") == "CONFIRMATION_REQUIRED" for entry in enable_entries))
+        self.assertTrue(any(entry.get("confirmation") == "preflight_failed"
+                            and entry.get("code") == "TASK_NOT_FOUND" for entry in enable_entries))
+        run_entries = [entry for entry in entries if entry["tool"] == "wb_run_once"]
+        self.assertTrue(any(entry.get("confirmation") == "argument" for entry in run_entries))
+        self.assertTrue(any(entry.get("confirmation") == "required" for entry in run_entries))
+        delete_entries = [entry for entry in entries if entry["tool"] == "wb_delete"]
+        self.assertTrue(any(entry.get("confirmation") == "argument" and entry.get("confirmed") is True
+                            for entry in delete_entries))
 
     def test_invalid_defaults_env_reports_structured_error(self):
         asyncio.run(self.exercise_invalid_defaults())
@@ -219,6 +235,13 @@ class StdioTests(BridgeCase):
                 self.assertEqual(len(prompts), 2)
                 self.assertIn(tid, prompts[0])
                 self.assertIn("wb_enable", prompts[0])
+                self.assertIn("确认测试", prompts[0])
+                self.assertIn("提示词摘要", prompts[0])
+                self.assertIn("模型", prompts[0])
+                delete_active = await client.call_tool("wb_delete", {"task_id": tid})
+                self.assertTrue(delete_active.isError)
+                self.assertEqual((delete_active.structuredContent or {})["code"], "TASK_STATE")
+                self.assertEqual(len(prompts), 2)
                 triggered = await client.call_tool("wb_run_once", {"task_id": tid})
                 self.assertFalse(triggered.isError)
                 self.assertEqual((triggered.structuredContent or {})["status"], "ACTIVE")
@@ -227,6 +250,20 @@ class StdioTests(BridgeCase):
                 self.assertFalse(deleted.isError)
                 self.assertTrue((deleted.structuredContent or {})["deleted"])
                 self.assertEqual(len(prompts), 4)
+                self.assertIn("确认测试", prompts[2])
+        audit_file = self.root / "state" / "audit.jsonl"
+        audit_entries = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines() if line]
+        enable_audit = [entry for entry in audit_entries if entry["tool"] == "wb_enable"]
+        self.assertTrue(any(entry.get("confirmation") == "declined" and entry.get("confirmed") is False
+                            and entry.get("code") == "USER_DECLINED" for entry in enable_audit))
+        self.assertTrue(any(entry.get("confirmation") == "elicitation" and entry.get("confirmed") is True
+                            and entry.get("outcome") == "OK" for entry in enable_audit))
+        self.assertTrue(any(entry.get("confirmation") == "elicitation"
+                            for entry in audit_entries if entry["tool"] == "wb_run_once"))
+        self.assertTrue(any(entry.get("confirmation") == "preflight_failed" and entry.get("code") == "TASK_STATE"
+                            for entry in audit_entries if entry["tool"] == "wb_delete"))
+        self.assertTrue(any(entry.get("confirmation") == "elicitation" and entry.get("outcome") == "OK"
+                            for entry in audit_entries if entry["tool"] == "wb_delete"))
 
     async def exercise_invalid_defaults(self):
         args = ["-m", "tests.test_stdio", str(self.root)]

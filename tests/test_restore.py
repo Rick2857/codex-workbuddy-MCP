@@ -1,6 +1,7 @@
 """Restoring a snapshot is validated and snapshots the live database before overwriting it."""
 import importlib.util
 import io
+import json
 import sqlite3
 import sys
 import unittest
@@ -8,6 +9,7 @@ from contextlib import closing, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from workbuddy_mcp.errors import BridgeError
 from .fixtures import BridgeCase
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -84,6 +86,60 @@ class RestoreTests(BridgeCase):
         with redirect_stdout(io.StringIO()):
             self.assertNotEqual(restore_script.main([str(self.tasks.db_path), "--profile", str(self.root),
                                                      "--state", str(self.tasks.state), "--yes"]), 0)
+
+    def test_restore_failure_rolls_back_to_safety_snapshot(self):
+        self.tasks.create("已恢复", "OK", self.when)
+        name = self.snapshot_name()
+        real_apply = restore_script._apply_snapshot
+        calls = []
+
+        def apply_then_fail(source, db_path):
+            calls.append(Path(source).name)
+            real_apply(source, db_path)
+            if len(calls) == 1:
+                raise RuntimeError("simulated post-restore verification failure")
+
+        with patch.object(restore_script, "workbuddy_processes", return_value=[]), \
+                patch.object(restore_script, "_apply_snapshot", side_effect=apply_then_fail):
+            with self.assertRaises(restore_script.RestoreError) as caught:
+                restore_script.restore(name, self.root, self.tasks.state, yes=True)
+        error = caught.exception
+        self.assertEqual(error.phase, "restore")
+        self.assertTrue(error.rolled_back)
+        self.assertIsNone(error.rollback_error)
+        self.assertEqual(calls, [name, error.safety_backup])
+        self.assertTrue(str(error.safety_backup).startswith("before-restore-"))
+        self.assertEqual(self.count(self.tasks.db_path), 1)
+        self.assertEqual(self.count(self.tasks.state / "backups" / error.safety_backup), 1)
+
+    def test_restore_snapshot_failure_does_not_touch_live_database(self):
+        self.tasks.create("已恢复", "OK", self.when)
+        name = self.snapshot_name()
+        with patch.object(restore_script, "workbuddy_processes", return_value=[]), \
+                patch.object(restore_script, "snapshot",
+                             side_effect=BridgeError("BACKUP_FAILED", "simulated disk full")):
+            with self.assertRaises(restore_script.RestoreError) as caught:
+                restore_script.restore(name, self.root, self.tasks.state, yes=True)
+        error = caught.exception
+        self.assertEqual(error.phase, "safety_snapshot")
+        self.assertIsNone(error.safety_backup)
+        self.assertIsNone(error.rolled_back)
+        self.assertIn("当前数据库未改动", str(error))
+        self.assertEqual(self.count(self.tasks.db_path), 1)
+        self.assertFalse(list((self.tasks.state / "backups").glob("before-restore-*.db")))
+
+    def test_restore_main_reports_phase_and_rollback_fields(self):
+        self.tasks.create("已恢复", "OK", self.when)
+        out = io.StringIO()
+        with patch.object(restore_script, "workbuddy_processes", return_value=[]), redirect_stdout(out):
+            code = restore_script.main([str(self.tasks.db_path), "--profile", str(self.root),
+                                        "--state", str(self.tasks.state), "--yes"])
+        self.assertNotEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["phase"], "validate")
+        self.assertIn("safety_backup", payload)
+        self.assertIn("rolled_back", payload)
 
 
 if __name__ == "__main__":

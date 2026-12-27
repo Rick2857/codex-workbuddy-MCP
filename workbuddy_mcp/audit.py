@@ -9,6 +9,9 @@ AUDIT_TOOLS = frozenset({
     "wb_delete", "wb_run_once",
 })
 ENV_AUDIT = "WORKBUDDY_MCP_AUDIT"
+ENV_MAX_BYTES = "WORKBUDDY_MCP_AUDIT_MAX_BYTES"
+DEFAULT_MAX_BYTES = 2_000_000
+KEEP_AUDIT_BACKUPS = 3
 
 
 def audit_enabled() -> bool:
@@ -27,6 +30,33 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def audit_max_bytes() -> int | None:
+    """Rotate audit.jsonl above this size; "0"/off/none disables rotation; bad values use default."""
+    raw = os.environ.get(ENV_MAX_BYTES)
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_BYTES
+    value = raw.strip().lower()
+    if value in ("0", "off", "none", "unlimited"):
+        return None
+    try:
+        size = int(value)
+    except ValueError:
+        return DEFAULT_MAX_BYTES
+    return size if size > 0 else DEFAULT_MAX_BYTES
+
+
+def rotate_audit(path: Path) -> None:
+    """Shift audit.jsonl to .1 keeping at most KEEP_AUDIT_BACKUPS rotated files."""
+    oldest = path.with_name(f"{path.name}.{KEEP_AUDIT_BACKUPS}")
+    oldest.unlink(missing_ok=True)
+    for index in range(KEEP_AUDIT_BACKUPS - 1, 0, -1):
+        source = path.with_name(f"{path.name}.{index}")
+        if source.exists():
+            source.replace(path.with_name(f"{path.name}.{index + 1}"))
+    if path.exists():
+        path.replace(path.with_name(f"{path.name}.1"))
+
+
 def append_audit(state: Path, record: dict) -> None:
     """Best effort: an audit failure must never break the operation it records."""
     if not audit_enabled():
@@ -34,8 +64,19 @@ def append_audit(state: Path, record: dict) -> None:
     try:
         path = audit_path(state)
         path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(record, ensure_ascii=False, sort_keys=True)
+        data = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+        limit = audit_max_bytes()
+        if limit is not None:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            if size and size + len(data.encode("utf-8")) > limit:
+                try:
+                    rotate_audit(path)
+                except OSError:
+                    pass
         with path.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+            handle.write(data)
     except OSError:
         pass

@@ -17,6 +17,17 @@ from workbuddy_mcp.tasks import HOME, STATE, now_ms, owner
 WORKBUDDY_PROCESS_NAMES = {"workbuddy.exe", "workbuddyai.exe"}
 
 
+class RestoreError(RuntimeError):
+    """Restore failure with phase and rollback details for machine-readable output."""
+
+    def __init__(self, message, *, phase, safety_backup=None, rolled_back=None, rollback_error=None):
+        super().__init__(message)
+        self.phase = phase
+        self.safety_backup = safety_backup
+        self.rolled_back = rolled_back
+        self.rollback_error = rollback_error
+
+
 def workbuddy_processes() -> list[str]:
     """Names of running WorkBuddy desktop processes, best effort (Windows tasklist)."""
     if os.name != "nt":
@@ -62,10 +73,22 @@ def _probe_not_locked(db_path: Path) -> None:
         raise RuntimeError("当前数据库正被占用或无法写入，请完全退出 WorkBuddy 后再恢复") from error
 
 
+def _apply_snapshot(source: Path, db_path: Path) -> None:
+    """Write one validated snapshot into the live database and verify the result."""
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=3,
+                                 isolation_level=None)) as src:
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True, timeout=1,
+                                     isolation_level=None)) as dst:
+            src.backup(dst)
+            if dst.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise RuntimeError("写入后的数据库未通过 quick_check")
+            check_schema(dst)
+
+
 def restore(backup, profile=HOME, state=STATE, *, yes=False, force=False):
     """Overwrite the live database with a validated snapshot; returns a JSON-ready summary."""
     if not yes:
-        raise RuntimeError("恢复会覆盖当前数据库，请加 --yes 确认")
+        raise RestoreError("恢复会覆盖当前数据库，请加 --yes 确认", phase="validate")
     profile = Path(profile).resolve()
     state = Path(state).resolve()
     db_path = profile / "workbuddy.db"
@@ -75,36 +98,45 @@ def restore(backup, profile=HOME, state=STATE, *, yes=False, force=False):
         if candidate.is_file():
             source = candidate
     if not source.is_file():
-        raise RuntimeError(f"找不到备份文件：{backup}")
+        raise RestoreError(f"找不到备份文件：{backup}", phase="validate")
     if source.resolve() == db_path.resolve():
-        raise RuntimeError("不能把当前数据库当作备份恢复")
+        raise RestoreError("不能把当前数据库当作备份恢复", phase="validate")
     if not db_path.is_file():
-        raise RuntimeError(f"找不到当前数据库：{db_path}")
+        raise RestoreError(f"找不到当前数据库：{db_path}", phase="validate")
     running = workbuddy_processes()
     if running and not force:
-        raise RuntimeError("WorkBuddy 正在运行（" + ", ".join(running) + "）；请先完全退出 WorkBuddy，"
-                           "或确认已关闭后加 --force")
-    _check_backup(source, profile)
-    _probe_not_locked(db_path)
+        raise RestoreError("WorkBuddy 正在运行（" + ", ".join(running) + "）；请先完全退出 WorkBuddy，"
+                           "或确认已关闭后加 --force", phase="validate")
+    try:
+        _check_backup(source, profile)
+        _probe_not_locked(db_path)
+    except RuntimeError as error:
+        raise RestoreError(str(error), phase="validate") from error
     target = state / "backups" / f"before-restore-{now_ms()}-{uuid.uuid4().hex[:8]}.db"
     try:
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=3,
                                      isolation_level=None)) as live:
             snapshot(live, target)
-        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=3,
-                                     isolation_level=None)) as src:
-            with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True, timeout=1,
-                                         isolation_level=None)) as dst:
-                src.backup(dst)
-                if dst.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-                    raise RuntimeError("恢复后的数据库未通过 quick_check；恢复前快照保存在 " + target.name)
-                check_schema(dst)
-    except sqlite3.Error as error:
-        raise RuntimeError("恢复失败；当前状态仍保留在恢复前快照 " + target.name + "："
-                           + str(error)) from error
-    except BridgeError as error:
-        raise RuntimeError("恢复后的数据库未通过结构校验；恢复前快照保存在 " + target.name + "："
-                           + str(error)) from error
+    except (sqlite3.Error, BridgeError, OSError) as error:
+        raise RestoreError(f"无法创建恢复前安全快照，已停止恢复（当前数据库未改动）：{error}",
+                           phase="safety_snapshot") from error
+    try:
+        _apply_snapshot(source, db_path)
+    except (sqlite3.Error, BridgeError, RuntimeError) as error:
+        rolled_back = False
+        rollback_error = None
+        try:
+            _apply_snapshot(target, db_path)
+            rolled_back = True
+        except (sqlite3.Error, BridgeError, RuntimeError) as rollback:
+            rollback_error = str(rollback)
+        if rolled_back:
+            message = f"恢复失败，已自动回滚到恢复前安全快照 {target.name}：{error}"
+        else:
+            message = (f"恢复失败且自动回滚失败；请人工用安全快照 {target.name} 恢复：{error}；"
+                       f"回滚错误：{rollback_error}")
+        raise RestoreError(message, phase="restore", safety_backup=target.name,
+                           rolled_back=rolled_back, rollback_error=rollback_error) from error
     try:
         prune_backups(target.parent)
     except BridgeError:
@@ -123,8 +155,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         result = restore(args.backup, args.profile, args.state, yes=args.yes, force=args.force)
-    except RuntimeError as error:
-        print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))
+    except RestoreError as error:
+        print(json.dumps({"ok": False, "error": str(error), "phase": error.phase,
+                          "safety_backup": error.safety_backup, "rolled_back": error.rolled_back,
+                          "rollback_error": error.rollback_error}, ensure_ascii=False))
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

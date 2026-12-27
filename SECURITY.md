@@ -32,13 +32,16 @@ What this project assumes and what it will not protect against:
   `%LOCALAPPDATA%\WorkBuddyMCP\backups`. Those snapshots contain private task and
   session data. Directory permissions are the ones WorkBuddy already uses; there is
   no additional encryption. The state directory also holds `audit.jsonl` (write tool
-  name, task ID, outcome code and count fields; never prompt, task name or output text)
-  and the `outbox/` directory plus `outbox-state.json` (completion metadata only:
-  task ID/name, run ID, status, success/failure codes and timestamps). Audit can be
-  disabled with `WORKBUDDY_MCP_AUDIT=false`. `scripts/restore.py` validates a snapshot
-  and saves a `before-restore-*.db` safety snapshot before overwriting the live
-  database, and refuses while WorkBuddy appears to be running or the database is locked
-  unless `--force` is given.
+  name, task ID, outcome code, count fields and confirmation provenance; never prompt,
+  task name or output text) with size-based rotation (`WORKBUDDY_MCP_AUDIT_MAX_BYTES`,
+  default 2 MB, three rotated copies), and the `outbox/` directory plus
+  `outbox-state.json` (completion metadata only: task ID/name, run ID, status,
+  success/failure codes and timestamps; newest `WORKBUDDY_MCP_OUTBOX_KEEP` entries,
+  default 500). Audit can be disabled with `WORKBUDDY_MCP_AUDIT=false`.
+  `scripts/restore.py` validates a snapshot and saves a `before-restore-*.db` safety
+  snapshot before overwriting the live database; on a restore/verification failure it
+  automatically writes that safety snapshot back, and refuses while WorkBuddy appears
+  to be running or the database is locked unless `--force` is given.
 - **Untrusted model output.** Prompts, results and evidence returned by `wb_get` are
   untrusted text. The server never executes, resolves or follows content returned by
   WorkBuddy. A client that treats that text as instructions can still be influenced
@@ -46,8 +49,11 @@ What this project assumes and what it will not protect against:
   To limit that risk, `wb_enable`, `wb_run_once` and `wb_delete` ask the user through
   MCP elicitation when the client supports it, and otherwise fail with
   `CONFIRMATION_REQUIRED` until the caller passes `confirmed=true` after explicit user
-  approval. A client that always passes `confirmed=true` or auto-approves elicitation
-  bypasses this safeguard and must be trusted.
+  approval. Before prompting, the server runs read-only preflight checks so invalid or
+  already-no-op requests fail without a prompt. The confirmation text includes a prompt
+  excerpt (untrusted text shown only for identification; the server never executes it)
+  plus schedule, model and budget summary. A client that always passes `confirmed=true`
+  or auto-approves elicitation bypasses this safeguard and must be trusted.
 - **No network.** The server speaks stdio only. It opens no port, sends no telemetry
   and uses no credentials. The CLI spawns a local child process with a standard
   environment.

@@ -1,10 +1,13 @@
 """Local file outbox for finished bridge runs. Metadata only; no prompt or output text."""
 import hashlib
 import json
+import os
 import uuid
 from pathlib import Path
 
 OUTBOX_INITIAL_LOOKBACK_MS = 24 * 3600 * 1000
+ENV_OUTBOX_KEEP = "WORKBUDDY_MCP_OUTBOX_KEEP"
+DEFAULT_OUTBOX_KEEP = 500
 
 
 def outbox_dir(state) -> Path:
@@ -13,6 +16,17 @@ def outbox_dir(state) -> Path:
 
 def marker_path(state) -> Path:
     return Path(state) / "outbox-state.json"
+
+
+def outbox_keep() -> int:
+    raw = os.environ.get(ENV_OUTBOX_KEEP)
+    if raw is None or not raw.strip():
+        return DEFAULT_OUTBOX_KEEP
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return DEFAULT_OUTBOX_KEEP
+    return value if value > 0 else DEFAULT_OUTBOX_KEEP
 
 
 def _ident(task_id, run_id) -> str:
@@ -37,6 +51,10 @@ def write_entry(state, entry: dict) -> bool:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+    try:
+        prune_entries(state)
+    except OSError:
+        pass
     return True
 
 
@@ -72,6 +90,15 @@ def ack_entries(state, entries: list[dict]) -> int:
             continue
         removed += 1
     return removed
+
+
+def prune_entries(state) -> int:
+    """Keep only the newest outbox_keep() notifications; returns how many were removed."""
+    keep = outbox_keep()
+    entries = list_entries(state)
+    if len(entries) <= keep:
+        return 0
+    return ack_entries(state, entries[:len(entries) - keep])
 
 
 def read_marker(state) -> int | None:

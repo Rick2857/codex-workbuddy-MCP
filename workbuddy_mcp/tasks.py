@@ -12,12 +12,13 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
+from .audit import audit_enabled, audit_max_bytes, audit_path
 from .backups import KEEP_BACKUPS as KEEP_BACKUPS, prune_backups, snapshot
 from .budget import daily_credit_limit, local_day_start_ms
 from .errors import BridgeError, BusyError, ReadOnlyError
 from .models import catalog, check_stored, current_defaults, resolve
-from .outbox import (OUTBOX_INITIAL_LOOKBACK_MS, ack_entries, list_entries, read_marker, write_entry,
-                     write_marker)
+from .outbox import (OUTBOX_INITIAL_LOOKBACK_MS, ack_entries, list_entries, outbox_keep, read_marker,
+                     write_entry, write_marker)
 from .schema import (AUTOMATION_INSERT_COLUMNS as AUTOMATION_INSERT_COLUMNS, DEPENDENCY_TABLES,
                      REQUIRED_COLUMNS as REQUIRED_COLUMNS, SCHEMA, VERIFIED_VERSIONS, VERSION,
                      check_schema, check_table_columns, column_affinity as column_affinity)
@@ -102,6 +103,12 @@ def check_name(name):
 def check_prompt(prompt):
     if not 1 <= len(prompt.strip()) <= 8000 or "\0" in prompt:
         raise BridgeError("INVALID_ARGUMENT", TASK_TEXT_ERROR)
+
+
+def prompt_excerpt(prompt, limit=200):
+    """Single-line preview of a stored prompt for the confirmation message only."""
+    text = " ".join((prompt or "").split())
+    return text[:limit] + ("…" if len(text) > limit else "")
 
 
 def stale_run_minutes():
@@ -483,8 +490,11 @@ class Tasks:
             "models": {"ok": False, "count": 0},
             "tasks": {"owned": 0, "active": 0, "paused": 0, "running": 0,
                       "stale_running": 0, "stale_running_runs": [], "stale_reason": None,
+                      "stale_error": None,
                       "drifted": 0, "drifted_active": 0, "drifted_tasks": []},
             "backups": {"count": 0, "latest": None, "latest_age_seconds": None},
+            "storage": {"audit_enabled": True, "audit_bytes": 0, "audit_rotated_files": 0,
+                        "audit_max_bytes": None, "outbox_count": 0, "outbox_bytes": 0, "outbox_keep": 0},
             "budget": {"ok": False, "currency": "credits", "period": "local_day", "limit": None,
                        "spent_today": None, "remaining": None, "exceeded": False,
                        "credited_runs": 0, "source": "bridge_tasks", "reason": None},
@@ -580,6 +590,7 @@ class Tasks:
                               "active": sum(1 for row in owned if row["status"] == "ACTIVE"),
                               "paused": sum(1 for row in owned if row["status"] == "PAUSED"),
                               "running": 0, "stale_running": 0, "stale_running_runs": [], "stale_reason": None,
+                              "stale_error": None,
                               "drifted": len(drifted),
                               "drifted_active": sum(1 for row in drifted if row["status"] == "ACTIVE"),
                               "drifted_tasks": [
@@ -593,41 +604,45 @@ class Tasks:
                     except BridgeError as error:
                         stale_ms = None
                         counts["stale_reason"] = error.code
-                    if stale_ms is not None:
-                        stale_runs: list[dict[str, Any]] = []
-                        now = now_ms()
-                        for row in owned:
-                            tid = row["id"]
-                            active = db.execute("""SELECT thread_id,status,created_at,updated_at
+                        counts["stale_error"] = {
+                            "code": error.code, "message": error.message, "details": dict(error.details)}
+                    stale_runs: list[dict[str, Any]] = []
+                    now = now_ms()
+                    for row in owned:
+                        tid = row["id"]
+                        active = db.execute("""SELECT thread_id,status,created_at,updated_at
+                                               FROM automation_runs WHERE automation_id=?
+                                               AND status IN ('QUEUED','IN_PROGRESS')""", (tid,)).fetchall()
+                        runtime_flag = db.execute("""SELECT 1 FROM automation_runtime_state
+                                                     WHERE automation_id=? AND running=1""",
+                                                 (tid,)).fetchone()
+                        if active or runtime_flag:
+                            counts["running"] += 1
+                        if stale_ms is None:
+                            continue
+                        if active:
+                            for run in active:
+                                last = run["updated_at"] or run["created_at"] or 0
+                                age = now - int(last)
+                                if age > stale_ms:
+                                    stale_runs.append({
+                                        "task_id": tid, "run_id": run["thread_id"],
+                                        "status": run["status"], "age_seconds": max(0, age // 1000),
+                                        "reason": "run_not_terminal"})
+                        elif runtime_flag:
+                            latest = db.execute("""SELECT thread_id,status,created_at,updated_at
                                                    FROM automation_runs WHERE automation_id=?
-                                                   AND status IN ('QUEUED','IN_PROGRESS')""", (tid,)).fetchall()
-                            runtime_flag = db.execute("""SELECT 1 FROM automation_runtime_state
-                                                         WHERE automation_id=? AND running=1""",
-                                                     (tid,)).fetchone()
-                            if active or runtime_flag:
-                                counts["running"] += 1
-                            if active:
-                                for run in active:
-                                    last = run["updated_at"] or run["created_at"] or 0
-                                    age = now - int(last)
-                                    if age > stale_ms:
-                                        stale_runs.append({
-                                            "task_id": tid, "run_id": run["thread_id"],
-                                            "status": run["status"], "age_seconds": max(0, age // 1000),
-                                            "reason": "run_not_terminal"})
-                            elif runtime_flag:
-                                latest = db.execute("""SELECT thread_id,status,created_at,updated_at
-                                                       FROM automation_runs WHERE automation_id=?
-                                                       ORDER BY created_at DESC, thread_id DESC LIMIT 1""",
-                                                    (tid,)).fetchone()
-                                if latest is not None:
-                                    last = latest["updated_at"] or latest["created_at"] or 0
-                                    age = now - int(last)
-                                    if age > stale_ms:
-                                        stale_runs.append({
-                                            "task_id": tid, "run_id": latest["thread_id"],
-                                            "status": latest["status"], "age_seconds": max(0, age // 1000),
-                                            "reason": "runtime_flag_without_active_run"})
+                                                   ORDER BY created_at DESC, thread_id DESC LIMIT 1""",
+                                                (tid,)).fetchone()
+                            if latest is not None:
+                                last = latest["updated_at"] or latest["created_at"] or 0
+                                age = now - int(last)
+                                if age > stale_ms:
+                                    stale_runs.append({
+                                        "task_id": tid, "run_id": latest["thread_id"],
+                                        "status": latest["status"], "age_seconds": max(0, age // 1000),
+                                        "reason": "runtime_flag_without_active_run"})
+                    if stale_ms is not None:
                         counts["stale_running"] = len(stale_runs)
                         counts["stale_running_runs"] = stale_runs
                 report["database"]["ok"] = True
@@ -641,6 +656,30 @@ class Tasks:
             report["budget"] = self.budget_status()
         except BridgeError as error:
             report["budget"]["reason"] = error.code
+        try:
+            audit_file = audit_path(self.state)
+            rotated = sorted(self.state.glob("audit.jsonl.*")) if self.state.is_dir() else []
+            audit_bytes = 0
+            for path in [audit_file, *rotated]:
+                try:
+                    audit_bytes += path.stat().st_size
+                except OSError:
+                    pass
+            outbox_bytes = 0
+            directory = self.state / "outbox"
+            if directory.is_dir():
+                for path in directory.glob("*.json"):
+                    try:
+                        outbox_bytes += path.stat().st_size
+                    except OSError:
+                        pass
+            report["storage"] = {"audit_enabled": audit_enabled(), "audit_bytes": audit_bytes,
+                                 "audit_rotated_files": len(rotated),
+                                 "audit_max_bytes": audit_max_bytes(),
+                                 "outbox_count": len(list_entries(self.state)),
+                                 "outbox_bytes": outbox_bytes, "outbox_keep": outbox_keep()}
+        except OSError:
+            pass
         if redact:
             report["profile"]["path"] = "<redacted>"
             if report["account"]["user_id"] is not None:
@@ -762,6 +801,50 @@ class Tasks:
                 except OSError:
                     pass
             raise
+
+    def preflight(self, action, task_id):
+        """Read-only validation and display details for enable/run_once/delete before confirmation."""
+        if action not in ("enable", "run_once", "delete"):
+            raise BridgeError("INVALID_ARGUMENT", "不支持的预检操作")
+        with self.connect() as (db, uid):
+            row = self.lookup(db, uid, task_id)
+            if action == "run_once" and row["status"] != "ACTIVE":
+                raise BridgeError("TASK_STATE", "立即执行需要任务处于 ACTIVE，请先 wb_enable")
+            running = db.execute("""SELECT 1 FROM automation_runtime_state WHERE automation_id=? AND running=1
+                                    UNION SELECT 1 FROM automation_runs WHERE automation_id=?
+                                    AND status IN ('QUEUED','IN_PROGRESS')""", (task_id, task_id)).fetchone()
+            if running:
+                raise BusyError("任务已在排队或运行中" if action == "run_once" else "任务排队或运行中，请稍后操作",
+                                details={"cause": "task_running"})
+            preview: dict[str, Any] = dict(self.summary(row), noop=False,
+                                            prompt_preview=prompt_excerpt(row["prompt"]),
+                                            prompt_chars=len(row["prompt"] or ""), budget=None)
+            if action in ("enable", "run_once"):
+                if (row["permission_mode"] != "default" or row["push_to_wechat"]
+                        or row["push_to_wecom_bot"] or not self.cwd(task_id).is_dir()):
+                    raise BridgeError("TASK_STATE", "任务权限、推送或工作目录已改变，拒绝启用"
+                                      if action == "enable" else "任务权限、推送或工作目录已改变，拒绝执行")
+                check_stored(self.profile, row)
+                if action == "enable":
+                    if row["status"] == "ACTIVE":
+                        preview["noop"] = True
+                        return preview
+                    self._enforce_budget(db, uid)
+                    preview["would_run_at"] = iso(next_time(row))
+                else:
+                    self._enforce_budget(db, uid)
+            elif row["status"] != "PAUSED":
+                raise BridgeError("TASK_STATE", "请先暂停任务")
+            try:
+                limit = daily_credit_limit()
+            except BridgeError:
+                limit = None
+            if limit is not None:
+                spent, credited = self._observed_spend(db, uid, local_day_start_ms())
+                preview["budget"] = {"limit": limit, "spent_today": round(spent, 6),
+                                     "remaining": round(max(0.0, limit - spent), 6),
+                                     "credited_runs": credited}
+            return preview
 
     def change(self, task_id, action, *, model=None):
         if action not in ("enable", "pause", "delete", "configure"):

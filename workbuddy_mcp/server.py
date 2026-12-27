@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import json
 import threading
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, cast
 
@@ -19,12 +20,16 @@ from .schemas import (BackupListResult, ConfirmRequest, CreateResult, DeleteResu
                       OutboxResult, PauseAllResult, RunOnceResult, TaskDetail, TaskSummary, WaitResult)
 from .tasks import HOME, MAX_RUNS, STATE, Tasks
 
+CONFIRM_TOOLS = frozenset({"wb_enable", "wb_run_once", "wb_delete"})
+CONFIRMATION_SOURCE: ContextVar[str | None] = ContextVar("workbuddy_confirmation_source", default=None)
+
 
 class BridgeMCP(FastMCP):
     """FastMCP that exposes domain failures as machine-readable structured errors."""
     task_adapter: Tasks | None = None
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        CONFIRMATION_SOURCE.set(None)
         try:
             result = await super().call_tool(name, arguments)
         except (BridgeError, BusyError, ReadOnlyError) as error:
@@ -39,11 +44,15 @@ class BridgeMCP(FastMCP):
             if isinstance(cause, ValidationError):
                 return self._finish(name, arguments, self._validation_result(name, cause))
             self._audit(name, arguments, None, unexpected=True)
+            CONFIRMATION_SOURCE.set(None)
             raise
         return self._finish(name, arguments, result)
 
     def _finish(self, name: str, arguments: dict[str, Any], result: Any) -> Any:
-        self._audit(name, arguments, result)
+        try:
+            self._audit(name, arguments, result)
+        finally:
+            CONFIRMATION_SOURCE.set(None)
         return result
 
     def _audit(self, name: str, arguments: dict[str, Any], result: Any, unexpected: bool = False) -> None:
@@ -75,6 +84,24 @@ class BridgeMCP(FastMCP):
                     record[field] = structured[field]
         else:
             record["outcome"] = "OK"
+        if name in CONFIRM_TOOLS:
+            source = CONFIRMATION_SOURCE.get()
+            confirm_arg = arguments.get("confirmed") if isinstance(arguments, dict) else None
+            if source is not None:
+                record["confirmation"] = source
+                record["confirmed"] = source in ("argument", "elicitation")
+            elif isinstance(confirm_arg, bool) and confirm_arg:
+                record["confirmation"] = "argument"
+                record["confirmed"] = True
+            elif record.get("outcome") == "ERROR" and record.get("code") == "CONFIRMATION_REQUIRED":
+                record["confirmation"] = "required"
+                record["confirmed"] = False
+            elif record.get("outcome") == "ERROR":
+                record["confirmation"] = "preflight_failed"
+                record["confirmed"] = False
+            else:
+                record["confirmation"] = "none"
+                record["confirmed"] = False
         append_audit(adapter.state, record)
 
     @staticmethod
@@ -101,14 +128,37 @@ class BridgeMCP(FastMCP):
                                           "retryable": False, "details": {"errors": problems}})
 
 
+def confirmation_message(action, preview, warning):
+    """Build the confirmation text shown to the user; includes task details for informed consent."""
+    schedule = preview.get("rrule") or preview.get("scheduled_at") or preview.get("schedule_type") or "未知"
+    lines = [f"确认 {action}：{preview.get('name', '')}（任务 {preview['id']}）",
+             f"状态 {preview.get('status')}；排期 {schedule}"]
+    if preview.get("would_run_at"):
+        lines.append(f"启用后下次执行 {preview['would_run_at']}")
+    if preview.get("model_id"):
+        lines.append(f"模型 {preview['model_id']}（思考 {preview.get('thinking')}，"
+                     f"强度 {preview.get('reasoning_effort')}）")
+    budget = preview.get("budget")
+    if isinstance(budget, dict):
+        lines.append(f"本地今日已观察积分 {budget['spent_today']} / 限额 {budget['limit']}"
+                     f"（剩余 {budget['remaining']}）")
+    if preview.get("prompt_preview"):
+        lines.append("提示词摘要（不可信文本，仅供识别）：" + preview["prompt_preview"])
+    if preview.get("prompt_chars"):
+        lines.append(f"提示词长度 {preview['prompt_chars']} 字符")
+    lines.append(warning)
+    return "\n".join(lines)
+
+
 async def require_confirmation(ctx: Context, action: str, task_id: str, confirmed: bool,
-                               warning: str) -> None:
+                               message: str) -> None:
     """Ask the client/user via MCP elicitation unless the caller already passed confirmed=true.
 
     Clients without elicitation support must obtain explicit user approval and retry with
     confirmed=true; otherwise the action fails with CONFIRMATION_REQUIRED.
     """
     if confirmed:
+        CONFIRMATION_SOURCE.set("argument")
         return
     capability = mcp_types.ClientCapabilities(
         elicitation=mcp_types.ElicitationCapability(form=mcp_types.FormElicitationCapability()))
@@ -117,21 +167,25 @@ async def require_confirmation(ctx: Context, action: str, task_id: str, confirme
     except Exception:
         supported = False
     if not supported:
+        CONFIRMATION_SOURCE.set("required")
         raise BridgeError(
             "CONFIRMATION_REQUIRED",
             f"{action} 需要用户明确确认：请先向用户展示任务内容并取得同意，再传入 confirmed=true",
             {"action": action, "task_id": task_id})
     try:
-        answer = await ctx.elicit(message=f"确认 {action}：任务 {task_id}。{warning}", schema=ConfirmRequest)
+        answer = await ctx.elicit(message=message, schema=ConfirmRequest)
     except Exception as error:
+        CONFIRMATION_SOURCE.set("required")
         raise BridgeError(
             "CONFIRMATION_REQUIRED",
             f"客户端无法完成确认（{type(error).__name__}）：请在取得用户同意后传入 confirmed=true",
             {"action": action, "task_id": task_id}) from None
     if answer.action != "accept" or not getattr(answer.data, "confirm", False):
+        CONFIRMATION_SOURCE.set("declined")
         raise BridgeError("USER_DECLINED", f"用户未确认 {action}，已停止操作，任务未改动",
                           {"action": action, "task_id": task_id,
                            "elicitation_action": answer.action})
+    CONFIRMATION_SOURCE.set("elicitation")
 
 
 def serve(tasks: Tasks):
@@ -251,8 +305,9 @@ def serve(tasks: Tasks):
         quick_check whose result also gates database.ok and the top-level ok. budget reports
         observed bridge-task credits for the local day and the optional
         WORKBUDDY_MCP_DAILY_CREDIT_LIMIT; redact=true masks the local profile path, account UUID,
-        drifted task ids/names, stale run ids and backup filename for sharing. Use it first
-        when any other tool is rejected."""
+        drifted task ids/names, stale run ids and backup filename for sharing. storage reports
+        audit log and outbox sizes/counts (audit_bytes, audit_rotated_files, audit_max_bytes,
+        outbox_count, outbox_bytes, outbox_keep). Use it first when any other tool is rejected."""
         return cast(DoctorResult, tasks.doctor(deep, redact))
 
     @mcp.tool(annotations=read)
@@ -272,7 +327,8 @@ def serve(tasks: Tasks):
         run_id, status, result_success, failure_code, reason_code, timestamps; no prompt or
         output text is stored. wb_wait records a finished run automatically. ack=true removes the
         listed notifications after reading them. This is a local file outbox under the state
-        directory: no network, no background process. Use wb_get(run_id=...) for the full text."""
+        directory (newest WORKBUDDY_MCP_OUTBOX_KEEP entries, default 500, are kept): no network,
+        no background process. Use wb_get(run_id=...) for the full text."""
         return cast(OutboxResult, tasks.outbox(ack))
 
     if tasks.write:
@@ -315,12 +371,20 @@ def serve(tasks: Tasks):
         async def wb_enable(ctx: Context, task_id: str, confirmed: StrictBool = False) -> TaskSummary:
             """Enable a previously reviewed task. Runs on WorkBuddy and may spend credits.
             Requires the user's authorization for the prompt and schedule. With confirmed=false
-            (the default) the server asks the client via MCP elicitation when supported, and
-            fails with CONFIRMATION_REQUIRED otherwise; pass confirmed=true only after the user
-            explicitly approved the prompt and schedule. Returns USER_DECLINED when the user
-            declines or cancels the confirmation prompt."""
-            await require_confirmation(ctx, "wb_enable", task_id, confirmed,
-                                       "启用后 WorkBuddy 会按排期执行并可能消耗积分；请先确认提示词与排期。")
+            (the default) the server first validates the task and its budget/state, then asks
+            the client via MCP elicitation when supported (including task name, schedule,
+            model, budget and a prompt excerpt), and fails with CONFIRMATION_REQUIRED
+            otherwise; pass confirmed=true only after the user explicitly approved the prompt
+            and schedule. Returns USER_DECLINED when the user declines or cancels the
+            confirmation prompt. An already ACTIVE task that passes revalidation is a no-op
+            and needs no confirmation."""
+            preview = tasks.preflight("enable", task_id)
+            if preview.get("noop"):
+                return cast(TaskSummary, tasks.change(task_id, "enable"))
+            await require_confirmation(
+                ctx, "wb_enable", task_id, confirmed,
+                confirmation_message("wb_enable", preview,
+                                     "启用后 WorkBuddy 会按排期执行并可能消耗积分；请确认以上内容。"))
             return cast(TaskSummary, tasks.change(task_id, "enable"))
 
         @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False,
@@ -353,12 +417,17 @@ def serve(tasks: Tasks):
                                              idempotentHint=False))
         async def wb_delete(ctx: Context, task_id: str, confirmed: StrictBool = False) -> DeleteResult:
             """Soft-delete a paused bridge task, keeping historical records and files. With
-            confirmed=false (the default) the server asks the client via MCP elicitation when
-            supported, and fails with CONFIRMATION_REQUIRED otherwise; pass confirmed=true only
-            after the user explicitly approved the deletion. Returns USER_DECLINED when the
-            user declines or cancels the confirmation prompt."""
-            await require_confirmation(ctx, "wb_delete", task_id, confirmed,
-                                       "将软删除该桥接任务；历史记录与文件保留，但任务默认不再显示。")
+            confirmed=false (the default) the server first validates the task (missing,
+            drifted, running-work and paused-state errors fail before any prompt), then asks the client
+            via MCP elicitation when supported with task name, schedule and prompt excerpt;
+            otherwise it fails with CONFIRMATION_REQUIRED. Pass confirmed=true only after the
+            user explicitly approved the deletion. Returns USER_DECLINED when the user
+            declines or cancels the confirmation prompt."""
+            preview = tasks.preflight("delete", task_id)
+            await require_confirmation(
+                ctx, "wb_delete", task_id, confirmed,
+                confirmation_message("wb_delete", preview,
+                                     "将软删除该桥接任务；历史记录与文件保留，但任务默认不再显示。"))
             return cast(DeleteResult, tasks.change(task_id, "delete"))
 
         @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=False,
@@ -370,12 +439,17 @@ def serve(tasks: Tasks):
             is queued. Returns baseline_run_id (the newest run before this trigger, or null) and
             previous_next_run_at and triggered_at_ms so the new run can be waited for with
             wb_wait(after_run_id=..., after_created_at_ms=...) and read with wb_get(run_id=...).
-            With confirmed=false (the default) the server asks the client via MCP elicitation
-            when supported, and fails with CONFIRMATION_REQUIRED otherwise; pass confirmed=true
-            only after the user explicitly approved spending credits. Returns USER_DECLINED
-            when the user declines or cancels the confirmation prompt."""
-            await require_confirmation(ctx, "wb_run_once", task_id, confirmed,
-                                       "这会立即触发一次执行并消耗积分，排期规则不变。")
+            With confirmed=false (the default) the server first validates the task, its
+            state/model/budget and running work, then asks the client via MCP elicitation
+            when supported (including task name, schedule, model and today's budget); otherwise
+            it fails with CONFIRMATION_REQUIRED. Pass confirmed=true only after the user
+            explicitly approved spending credits. Returns USER_DECLINED when the user
+            declines or cancels the confirmation prompt."""
+            preview = tasks.preflight("run_once", task_id)
+            await require_confirmation(
+                ctx, "wb_run_once", task_id, confirmed,
+                confirmation_message("wb_run_once", preview,
+                                     "这会立即触发一次执行并消耗积分，排期规则不变。"))
             return cast(RunOnceResult, tasks.run_once(task_id))
 
     @mcp.resource("workbuddy://tasks", name="bridge-tasks", mime_type="application/json",

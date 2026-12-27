@@ -186,6 +186,7 @@ class TaskCounts(_Model):
     stale_running: int = 0
     stale_running_runs: list[StaleRun] = Field(default_factory=list)
     stale_reason: str | None = None
+    stale_error: dict[str, Any] | None = None
     drifted: int = 0
     drifted_active: int = 0
     drifted_tasks: list[DriftedTask] = Field(default_factory=list)
@@ -213,6 +214,16 @@ class BackupListResult(_Model):
     count: int = 0
     latest: str | None = None
     backups: list[BackupInfo] = Field(default_factory=list)
+
+
+class StorageCheck(_Model):
+    audit_enabled: bool = True
+    audit_bytes: int = 0
+    audit_rotated_files: int = 0
+    audit_max_bytes: int | None = None
+    outbox_count: int = 0
+    outbox_bytes: int = 0
+    outbox_keep: int = 0
 
 
 class OutboxEntry(_Model):
@@ -265,6 +276,7 @@ class DoctorResult(_Model):
     models: ModelCheck = Field(default_factory=ModelCheck)
     tasks: TaskCounts = Field(default_factory=TaskCounts)
     backups: BackupCheck = Field(default_factory=BackupCheck)
+    storage: StorageCheck = Field(default_factory=StorageCheck)
     budget: BudgetCheck = Field(default_factory=BudgetCheck)
     write: bool = False
     database: DatabaseCheck = Field(default_factory=DatabaseCheck)
@@ -274,7 +286,8 @@ __all__ = [
     "AccountCheck", "BackupCheck", "BackupInfo", "BackupListResult", "BudgetCheck", "CreateResult",
     "DatabaseCheck", "DeleteResult", "DoctorResult", "DriftedTask", "OutboxEntry", "OutboxResult",
     "ListResult", "ModelCheck", "PauseAllResult", "ProfileCheck", "RunInfo", "RunOnceResult", "RuntimeInfo",
-    "SchemaCheck", "SkippedTask", "StaleRun", "TableCheck", "TaskCounts", "TaskDetail", "TaskSummary", "TriggerCheck",
+    "SchemaCheck", "SkippedTask", "StaleRun", "StorageCheck", "TableCheck", "TaskCounts", "TaskDetail",
+    "TaskSummary", "TriggerCheck",
     "VersionCheck",
     "WaitResult",
 ]

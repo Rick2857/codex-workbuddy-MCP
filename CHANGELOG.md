@@ -8,6 +8,24 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- Confirmation preflight: `wb_enable`, `wb_run_once` and `wb_delete` first run read-only
+  checks (task existence/ownership, running work, state/model/budget), return the
+  existing error without prompting when they fail, and skip the prompt for an already
+  ACTIVE no-op `wb_enable`. Elicitation text now includes task name, status, schedule,
+  next run after enabling, model, local budget and a prompt excerpt (untrusted text for
+  identification only).
+- Audit records for the confirmation-gated tools now include `confirmation` provenance
+  (`argument` / `elicitation` / `declined` / `required` / `preflight_failed` / `none`)
+  and a `confirmed` boolean. `audit.jsonl` rotates at
+  `WORKBUDDY_MCP_AUDIT_MAX_BYTES` (default 2,000,000; `0`/`off`/`none` disables),
+  keeping three rotated files; `WORKBUDDY_MCP_OUTBOX_KEEP` (default 500) bounds the
+  outbox to its newest entries. `wb_doctor.storage` reports audit/outbox sizes, counts
+  and limits. CLI passes the two new environment variables through.
+- `scripts/restore.py` now runs in phases (validate → safety snapshot → restore/verify),
+  stops without touching the live database if the safety snapshot fails, and
+  automatically rolls back to the safety snapshot when restore or verification fails.
+  Failures carry `phase`, `safety_backup`, `rolled_back` and `rollback_error`, and
+  `main()` emits those fields in its JSON error line.
 - `wb_pause_all` (CLI `pause-all`): pause every ACTIVE bridge task, reporting queued or
   running tasks as `skipped_running` instead of interrupting them; intended as an
   emergency stop or after the daily credit budget is exceeded.
@@ -62,6 +80,12 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- `wb_doctor.tasks.running` is now counted unconditionally, so an invalid
+  `WORKBUDDY_MCP_STALE_RUN_MINUTES` no longer reports zero running tasks; `tasks`
+  also carries `stale_error` (code, message and env/value details) alongside
+  `stale_reason`.
+- `scripts/restore.py` no longer reports a missing safety snapshot when the snapshot
+  phase itself fails, and no longer leaves a failed restore unverified in place.
 - `wb_doctor` no longer crashes when the account check is skipped or fails
   (`stale_reason` key now always present in `tasks`).
 - `wb_get` always includes `stale=false` for runs that are not suspect, so callers do

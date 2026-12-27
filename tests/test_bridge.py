@@ -15,8 +15,11 @@ from typing import Any
 from unittest.mock import patch
 
 from workbuddy_mcp.errors import BridgeError, BusyError, ReadOnlyError, error_payload
+from workbuddy_mcp.audit import append_audit, audit_path
 from workbuddy_mcp.models import task_defaults_from_env
-from workbuddy_mcp.tasks import VERSION, Tasks, check_schema, is_busy_error, prune_backups, schedule
+from workbuddy_mcp.outbox import list_entries as outbox_entries, write_entry as write_outbox_entry
+from workbuddy_mcp.tasks import (VERSION, Tasks, check_schema, is_busy_error, prompt_excerpt, prune_backups,
+                                 schedule)
 from .fixtures import BridgeCase, TABLES, model_fixture
 
 
@@ -1127,6 +1130,35 @@ class BridgeTests(BridgeCase):
         self.assertEqual(again["paused_count"], 0)
         self.assertEqual([task["id"] for task in again["skipped_running"]], [second])
 
+    def test_preflight_checks_confirm_actions(self):
+        tid = self.tasks.create("预检任务", "第一行\n第二行", self.when)["id"]
+        preview = self.tasks.preflight("enable", tid)
+        self.assertFalse(preview["noop"])
+        self.assertEqual(preview["name"], "[WB-MCP] 预检任务")
+        self.assertEqual(preview["status"], "PAUSED")
+        self.assertEqual(preview["prompt_preview"], "第一行 第二行")
+        self.assertIn("would_run_at", preview)
+        self.assertEqual(self.tasks.preflight("delete", tid)["id"], tid)
+        with self.assertRaises(BridgeError) as caught:
+            self.tasks.preflight("run_once", tid)
+        self.assertEqual(caught.exception.code, "TASK_STATE")
+        self.tasks.change(tid, "enable")
+        self.assertTrue(self.tasks.preflight("enable", tid)["noop"])
+        with self.assertRaises(BridgeError) as caught:
+            self.tasks.preflight("delete", tid)
+        self.assertEqual(caught.exception.code, "TASK_STATE")
+        active = self.tasks.preflight("run_once", tid)
+        self.assertFalse(active["noop"])
+        self.assertEqual(active["status"], "ACTIVE")
+        with self.assertRaises(BridgeError) as caught:
+            self.tasks.preflight("enable", "00000000-0000-4000-8000-000000000099")
+        self.assertEqual(caught.exception.code, "TASK_NOT_FOUND")
+        with patch.dict(os.environ, {"WORKBUDDY_MCP_DAILY_CREDIT_LIMIT": "0"}):
+            with self.assertRaises(BridgeError) as caught:
+                self.tasks.preflight("run_once", tid)
+        self.assertEqual(caught.exception.code, "BUDGET_EXCEEDED")
+        self.assertEqual(prompt_excerpt("a\nb", limit=2), "a …")
+
     def test_profile_state_and_default_model_env_overrides(self):
         env = dict(os.environ)
         env.update({"WORKBUDDY_MCP_PROFILE": str(self.root / "profile-from-env"),
@@ -1198,6 +1230,10 @@ class BridgeTests(BridgeCase):
             report = self.tasks.doctor()
             self.assertFalse(report["ok"])
             self.assertEqual(report["tasks"]["stale_reason"], "INVALID_CONFIGURATION")
+            self.assertEqual(report["tasks"]["stale_error"]["details"]["env"],
+                             "WORKBUDDY_MCP_STALE_RUN_MINUTES")
+            self.assertEqual(report["tasks"]["running"], 2)
+            self.assertEqual(report["tasks"]["stale_running"], 0)
             detail = self.tasks.get(tid)
             self.assertFalse(detail["runs"][0]["stale"])
 
@@ -1230,6 +1266,43 @@ class BridgeTests(BridgeCase):
         time.sleep(0.01)
         scanned = self.tasks.outbox()
         self.assertEqual([item["run_id"] for item in scanned["entries"]], ["scan-run"])
+
+    def test_audit_rotation_keeps_recent_entries_and_doctor_storage(self):
+        state = self.tasks.state
+        with patch.dict(os.environ, {"WORKBUDDY_MCP_AUDIT_MAX_BYTES": "260", "WORKBUDDY_MCP_AUDIT": "true"}):
+            for index in range(12):
+                append_audit(state, {"time": "t", "tool": "wb_create", "task_id": f"task-{index}",
+                                     "outcome": "OK"})
+        rotated = sorted(state.glob("audit.jsonl.*"))
+        self.assertGreaterEqual(len(rotated), 1)
+        self.assertLessEqual(len(rotated), 3)
+        lines = audit_path(state).read_text(encoding="utf-8").splitlines()
+        self.assertTrue(lines)
+        all_lines = lines + [line for path in rotated for line in path.read_text(encoding="utf-8").splitlines()]
+        ids = [json.loads(line)["task_id"] for line in all_lines]
+        self.assertIn("task-11", ids)
+        self.assertLessEqual(len(ids), 12)
+        report = self.tasks.doctor()
+        self.assertTrue(report["storage"]["audit_enabled"])
+        self.assertGreaterEqual(report["storage"]["audit_bytes"], len(audit_path(state).read_bytes()))
+        self.assertEqual(report["storage"]["audit_rotated_files"], len(rotated))
+        self.assertEqual(report["storage"]["outbox_keep"], 500)
+        with patch.dict(os.environ, {"WORKBUDDY_MCP_AUDIT": "false", "WORKBUDDY_MCP_AUDIT_MAX_BYTES": "off"}):
+            disabled = self.tasks.doctor()
+        self.assertFalse(disabled["storage"]["audit_enabled"])
+        self.assertIsNone(disabled["storage"]["audit_max_bytes"])
+
+    def test_outbox_retention_limit(self):
+        state = self.tasks.state
+        with patch.dict(os.environ, {"WORKBUDDY_MCP_OUTBOX_KEEP": "2"}):
+            for index in range(4):
+                write_outbox_entry(state, {"task_id": "t", "task_name": "n", "run_id": f"r{index}",
+                                           "status": "ACCEPTED", "result_success": 1,
+                                           "detected_at_ms": 1000 + index})
+            entries = outbox_entries(state)
+        self.assertEqual([entry["run_id"] for entry in entries], ["r2", "r3"])
+        with patch.dict(os.environ, {"WORKBUDDY_MCP_OUTBOX_KEEP": "bad"}):
+            self.assertEqual(self.tasks.doctor()["storage"]["outbox_keep"], 500)
 
     def test_backup_max_age_env_and_validation(self):
         directory = self.tasks.state / "backups"
