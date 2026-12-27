@@ -21,8 +21,8 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "mcp==1.30.0",  # 1.x is the last SDK line for Python 3.10; 2.x needs 3.11 and renames FastMCP
-    "pydantic==2.14.4",
+    "mcp>=1.30.0,<2",  # 1.x is the last SDK line for Python 3.10; 2.x needs 3.11 and renames FastMCP
+    "pydantic>=2.14.4,<3",
 ]
 
 [project.urls]
@@ -48,6 +48,7 @@ module-root = ""
 
 [dependency-groups]
 dev = [
+    "coverage>=7.6",
     "mypy>=1.11",
     "ruff>=0.9",
 ]

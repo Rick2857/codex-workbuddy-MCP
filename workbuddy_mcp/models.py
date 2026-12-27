@@ -129,13 +129,18 @@ def parse_window(value):
                       {"field": "context_window", "expected": "integer tokens or a decimal K/M label"})
 
 
+def _config_error(name: str, raw: str | None, detail: str) -> NoReturn:
+    raise BridgeError("INVALID_CONFIGURATION", f"{name} 配置非法：{detail}",
+                      {"env": name, "value": raw})
+
+
 def _env_flag(raw: str, name: str) -> bool:
     value = raw.strip().lower()
     if value in ("1", "true", "yes", "on"):
         return True
     if value in ("0", "false", "no", "off"):
         return False
-    raise RuntimeError(f"{name} 必须是 true/false，实际为 {raw!r}")
+    _config_error(name, raw, "必须是 true/false")
 
 
 def task_defaults_from_env(environ=None):
@@ -153,7 +158,8 @@ def task_defaults_from_env(environ=None):
         if effort in ("", "none", "null"):
             effort = None
     if not thinking and effort is not None:
-        raise RuntimeError("thinking 关闭时 WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT 必须为空或 none")
+        _config_error("WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT", env.get("WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT"),
+                      "thinking 关闭时推理强度必须为空或 none")
     raw_window = env.get("WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW")
     if raw_window is None:
         window = 1_000_000
@@ -162,17 +168,35 @@ def task_defaults_from_env(environ=None):
     else:
         try:
             window = parse_window(raw_window.strip())
-        except BridgeError as error:
-            raise RuntimeError(f"WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW 无效：{error.message}") from None
+        except BridgeError:
+            _config_error("WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW", raw_window,
+                          "必须是整数 token 数或十进制 K/M 档位，例如 1M")
     return dict(model_id=model_id, thinking=thinking, reasoning_effort=effort, context_window=window)
 
 
-TASK_DEFAULTS = task_defaults_from_env()
+def _load_defaults() -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Parse startup defaults without crashing the process; keep the error for reporting."""
+    try:
+        return task_defaults_from_env(), None
+    except BridgeError as error:
+        return BUILTIN_DEFAULTS.copy(), {"code": error.code, "message": error.message,
+                                         "details": dict(error.details)}
+
+
+def current_defaults(environ=None) -> dict[str, Any]:
+    """Read the effective bridge defaults; raises INVALID_CONFIGURATION for bad values."""
+    return task_defaults_from_env(None if environ is None else environ)
+
+
+BUILTIN_DEFAULTS = dict(model_id="deepseek-v4.1-flash", thinking=True,
+                        reasoning_effort="max", context_window=1_000_000)
+TASK_DEFAULTS, DEFAULTS_ERROR = _load_defaults()
 
 
 def resolve(profile, model_id=None, thinking=None, reasoning_effort=None, context_window=None):
+    defaults = current_defaults()
     if model_id is None:
-        model_id = TASK_DEFAULTS["model_id"]
+        model_id = defaults["model_id"]
     models = catalog(profile)
     key = re.sub(r"\s+", "-", model_id.strip().lower())
     if key not in models:
@@ -181,14 +205,14 @@ def resolve(profile, model_id=None, thinking=None, reasoning_effort=None, contex
     model = models[key]
     # Fail if the preferred model loses a preset. A different model inherits only
     # compatible defaults. Explicit overrides are always validated as supplied.
-    preferred = key == TASK_DEFAULTS["model_id"]
+    preferred = key == defaults["model_id"]
     if thinking is None and (preferred or model["supports_thinking"]):
-        thinking = TASK_DEFAULTS["thinking"]
+        thinking = defaults["thinking"]
     if reasoning_effort is None and thinking and (
-            preferred or TASK_DEFAULTS["reasoning_effort"] in model["reasoning_efforts"]):
-        reasoning_effort = TASK_DEFAULTS["reasoning_effort"]
-    if context_window is None and (preferred or TASK_DEFAULTS["context_window"] in model["context_windows"]):
-        context_window = TASK_DEFAULTS["context_window"]
+            preferred or defaults["reasoning_effort"] in model["reasoning_efforts"]):
+        reasoning_effort = defaults["reasoning_effort"]
+    if context_window is None and (preferred or defaults["context_window"] in model["context_windows"]):
+        context_window = defaults["context_window"]
     return validate(model, thinking, reasoning_effort, context_window)
 
 

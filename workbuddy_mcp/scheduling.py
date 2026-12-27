@@ -32,13 +32,21 @@ def schedule(when, repeat):
         if dt.tzinfo is None or dt.timestamp() * 1000 <= now_ms():
             raise BridgeError("INVALID_SCHEDULE", "单次任务必须使用含时区的未来 ISO 8601 时间")
         return "once", iso(int(dt.timestamp() * 1000)), ""
-    if (repeat not in ("daily", "weekdays", *DAYS) or not isinstance(when, str)
-            or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", when)):
-        raise BridgeError("INVALID_SCHEDULE", "重复任务使用本地时间 HH:MM 和 daily、weekdays 或 MO 至 SU")
+    if not isinstance(repeat, str) or not isinstance(when, str) \
+            or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", when):
+        raise BridgeError("INVALID_SCHEDULE",
+                          "重复任务使用本地时间 HH:MM 和 daily、weekdays 或 MO 至 SU（可用逗号组合，如 MO,WE,FR）")
     hour, minute = map(int, when.split(":"))
-    freq = "DAILY" if repeat == "daily" else "WEEKLY;BYDAY=" + (
-        "MO,TU,WE,TH,FR" if repeat == "weekdays" else repeat
-    )
+    if repeat == "daily":
+        freq = "DAILY"
+    elif repeat == "weekdays":
+        freq = "WEEKLY;BYDAY=MO,TU,WE,TH,FR"
+    else:
+        parts = [part.strip().upper() for part in repeat.split(",")]
+        if not parts or any(part not in DAYS for part in parts):
+            raise BridgeError("INVALID_SCHEDULE",
+                              "重复任务使用本地时间 HH:MM 和 daily、weekdays 或 MO 至 SU（可用逗号组合，如 MO,WE,FR）")
+        freq = "WEEKLY;BYDAY=" + ",".join(day for day in DAYS if day in parts)
     return "recurring", None, f"FREQ={freq};BYHOUR={hour};BYMINUTE={minute}"
 
 

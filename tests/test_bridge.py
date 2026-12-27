@@ -88,20 +88,35 @@ class BridgeTests(BridgeCase):
             self.tasks.get(tid)
 
     def test_repeat(self):
-        for repeat in ("daily", "weekdays", "TU", "SU"):
+        for repeat in ("daily", "weekdays", "TU", "SU", "MO,WE,FR", "FR,MO"):
             with self.subTest(repeat=repeat):
                 row = self.tasks.create("测试", "OK", "09:15", repeat)
                 scheduled = self.tasks.change(row["id"], "enable")
                 dt = datetime.fromisoformat(scheduled["next_run_at"].replace("Z", "+00:00")).astimezone()
                 self.assertGreater(dt, datetime.now().astimezone())
                 self.assertEqual((dt.hour, dt.minute), (9, 15))
-                self.assertIn(dt.weekday(), {"daily": range(7), "weekdays": range(5), "TU": [1], "SU": [6]}[repeat])
+                expected = {"daily": range(7), "weekdays": range(5), "TU": [1], "SU": [6],
+                            "MO,WE,FR": [0, 2, 4], "FR,MO": [0, 4]}[repeat]
+                self.assertIn(dt.weekday(), expected)
+                if repeat == "FR,MO":
+                    self.assertEqual(scheduled["rrule"], "FREQ=WEEKLY;BYDAY=MO,FR;BYHOUR=9;BYMINUTE=15")
+                elif repeat == "MO,WE,FR":
+                    self.assertEqual(scheduled["rrule"], "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYHOUR=9;BYMINUTE=15")
 
     def test_bad_time(self):
         for when, repeat in (("2000-01-01T00:00:00Z", "once"), ("2099-01-01T08:00", "once"),
-                             ("10:00", "not-a-rule"), ("25:01", "daily"), ("10:75", "MO")):
+                             ("10:00", "not-a-rule"), ("25:01", "daily"), ("10:75", "MO"),
+                             ("10:00", "MO,XX"), ("10:00", "MO,"), ("10:00", ",")):
             with self.assertRaises(ValueError):
                 schedule(when, repeat)
+
+    def test_multi_weekday_create_is_idempotent(self):
+        first = self.tasks.create("多星期", "OK", "09:00", "MO,WE,FR", task_id="00000000-0000-4000-8000-000000000001")
+        again = self.tasks.create("多星期", "OK", "09:00", "FR,MO,WE",
+                                  task_id="00000000-0000-4000-8000-000000000001")
+        self.assertFalse(first.get("idempotent", False))
+        self.assertTrue(again["idempotent"])
+        self.assertEqual(again["rrule"], "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYHOUR=9;BYMINUTE=0")
 
     def test_malformed_schedule_time_is_structured(self):
         for when in ("not-a-date", "2026-13-40T99:99:99Z", "", "09:00"):
@@ -1057,13 +1072,60 @@ class BridgeTests(BridgeCase):
                                       reasoning_effort=None, context_window=600000))
         normalized = task_defaults_from_env({"WORKBUDDY_MCP_DEFAULT_MODEL": " DeepSeek V4.1 Flash "})
         self.assertEqual(normalized["model_id"], "deepseek-v4.1-flash")
-        with self.assertRaises(RuntimeError):
-            task_defaults_from_env({"WORKBUDDY_MCP_DEFAULT_THINKING": "maybe"})
-        with self.assertRaises(RuntimeError):
-            task_defaults_from_env({"WORKBUDDY_MCP_DEFAULT_THINKING": "false",
-                                    "WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT": "max"})
-        with self.assertRaises(RuntimeError):
-            task_defaults_from_env({"WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW": "bogus"})
+        for environ in ({"WORKBUDDY_MCP_DEFAULT_THINKING": "maybe"},
+                        {"WORKBUDDY_MCP_DEFAULT_THINKING": "false",
+                         "WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT": "max"},
+                        {"WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW": "bogus"}):
+            with self.assertRaises(BridgeError) as caught:
+                task_defaults_from_env(environ)
+            self.assertEqual(caught.exception.code, "INVALID_CONFIGURATION")
+
+    def test_invalid_default_env_is_reported_instead_of_crashing(self):
+        with patch.dict(os.environ, {"WORKBUDDY_MCP_DEFAULT_THINKING": "maybe"}):
+            report = self.tasks.doctor()
+            self.assertFalse(report["ok"])
+            self.assertFalse(report["models"]["ok"])
+            self.assertEqual(report["models"]["reason"], "INVALID_CONFIGURATION")
+            self.assertEqual(report["models"]["defaults_error"]["code"], "INVALID_CONFIGURATION")
+            self.assertEqual(report["models"]["defaults_error"]["details"]["env"],
+                             "WORKBUDDY_MCP_DEFAULT_THINKING")
+            with self.assertRaises(BridgeError) as caught:
+                self.tasks.models()
+            self.assertEqual(caught.exception.code, "INVALID_CONFIGURATION")
+            with self.assertRaises(BridgeError) as caught:
+                self.tasks.create("坏配置", "OK", self.when)
+            self.assertEqual(caught.exception.code, "INVALID_CONFIGURATION")
+            with self.assertRaises(BridgeError) as caught:
+                self.tasks.create("坏配置", "OK", self.when, model_id="deepseek-v4.1-flash")
+            self.assertEqual(caught.exception.code, "INVALID_CONFIGURATION")
+        env = dict(os.environ, WORKBUDDY_MCP_DEFAULT_THINKING="maybe")
+        code = "import workbuddy_mcp.server, workbuddy_mcp.tasks; print('started')"
+        result = subprocess.run([sys.executable, "-c", code], cwd=str(Path(__file__).resolve().parent.parent),
+                                env=env, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "started")
+
+    def test_pause_all_pauses_owned_active_and_skips_running(self):
+        first = self.tasks.create("一", "OK", self.when)["id"]
+        second = self.tasks.create("二", "OK", self.when)["id"]
+        other = self.tasks.create("三", "OK", self.when)["id"]
+        for tid in (first, second, other):
+            self.tasks.change(tid, "enable")
+        self.db.execute("INSERT INTO automation_runtime_state(automation_id,running) VALUES(?,1)", (second,))
+        self.db.execute("UPDATE automations SET name='普通任务' WHERE id=?", (other,))
+        result = self.tasks.pause_all()
+        self.assertEqual([task["id"] for task in result["paused"]], [first])
+        self.assertEqual([task["id"] for task in result["skipped_running"]], [second])
+        self.assertEqual((result["paused_count"], result["skipped_count"]), (1, 1))
+        self.assertEqual(result["paused"][0]["status"], "PAUSED")
+        self.assertEqual(self.tasks.get(first)["status"], "PAUSED")
+        self.assertEqual(self.tasks.get(second)["status"], "ACTIVE")
+        self.assertEqual(self.db.execute("SELECT status FROM automations WHERE id=?", (other,)).fetchone()[0],
+                         "ACTIVE")
+        again = self.tasks.pause_all()
+        self.assertEqual(again["paused_count"], 0)
+        self.assertEqual([task["id"] for task in again["skipped_running"]], [second])
 
     def test_profile_state_and_default_model_env_overrides(self):
         env = dict(os.environ)
@@ -1101,6 +1163,73 @@ class BridgeTests(BridgeCase):
         self.assertEqual(hidden["backups"]["latest"], "<redacted>")
         self.assertTrue(hidden["ok"])
         self.assertEqual(hidden["tasks"]["owned"], 1)
+
+    def test_stale_running_run_detection(self):
+        tid = self.tasks.create("卡住", "OK", self.when)["id"]
+        flag_tid = self.tasks.create("标志卡住", "OK", self.when)["id"]
+        old = int(time.time() * 1000) - 2 * 3600 * 1000
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,result_success,created_at,updated_at)
+            VALUES('stuck-run',?,'IN_PROGRESS',NULL,?,?)""", (tid, old, old))
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,result_success,created_at,updated_at)
+            VALUES('done-run',?,'ACCEPTED',1,?,?)""", (flag_tid, old, old))
+        self.db.execute("INSERT INTO automation_runtime_state(automation_id,running) VALUES(?,1)", (tid,))
+        self.db.execute("INSERT INTO automation_runtime_state(automation_id,running) VALUES(?,1)", (flag_tid,))
+        with patch.dict(os.environ, {"WORKBUDDY_MCP_STALE_RUN_MINUTES": "30"}):
+            report = self.tasks.doctor()
+            self.assertEqual(report["tasks"]["running"], 2)
+            self.assertEqual(report["tasks"]["stale_running"], 2)
+            stale = {item["run_id"]: item for item in report["tasks"]["stale_running_runs"]}
+            self.assertEqual(stale["stuck-run"]["reason"], "run_not_terminal")
+            self.assertEqual(stale["stuck-run"]["status"], "IN_PROGRESS")
+            self.assertEqual(stale["done-run"]["reason"], "runtime_flag_without_active_run")
+            self.assertGreater(stale["stuck-run"]["age_seconds"], 7000)
+            detail = self.tasks.get(tid)
+            self.assertTrue(detail["runs"][0]["stale"])
+            self.assertGreater(detail["runs"][0]["stale_seconds"], 7000)
+            done = self.tasks.get(flag_tid)
+            self.assertFalse(done["runs"][0]["stale"])
+            hidden = self.tasks.doctor(redact=True)
+            self.assertTrue(hidden["redacted"])
+            for item in hidden["tasks"]["stale_running_runs"]:
+                self.assertEqual((item["task_id"], item["run_id"]), ("<redacted>", "<redacted>"))
+        with patch.dict(os.environ, {"WORKBUDDY_MCP_STALE_RUN_MINUTES": "0"}):
+            report = self.tasks.doctor()
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["tasks"]["stale_reason"], "INVALID_CONFIGURATION")
+            detail = self.tasks.get(tid)
+            self.assertFalse(detail["runs"][0]["stale"])
+
+    def test_outbox_records_finished_runs_once_and_ack(self):
+        tid = self.tasks.create("通知", "OK", self.when)["id"]
+        self.tasks.change(tid, "enable")
+        now = int(time.time() * 1000)
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,result_success,created_at,updated_at)
+            VALUES('note-run',?,'ACCEPTED',1,?,?)""", (tid, now, now))
+        waited = self.tasks.wait(tid, timeout_seconds=5, after_created_at_ms=now - 10)
+        self.assertTrue(waited["finished"])
+        first = self.tasks.outbox()
+        self.assertEqual(first["count"], 1)
+        entry = first["entries"][0]
+        self.assertEqual((entry["task_id"], entry["run_id"], entry["status"], entry["result_success"]),
+                         (tid, "note-run", "ACCEPTED", 1))
+        self.assertEqual(entry["task_name"], "[WB-MCP] 通知")
+        self.assertNotIn("output", entry)
+        self.assertNotIn("prompt", entry)
+        self.assertEqual(self.tasks.outbox()["count"], 1)
+        acked = self.tasks.outbox(ack=True)
+        self.assertEqual((acked["count"], acked["acked"]), (0, 1))
+        self.assertEqual(self.tasks.outbox()["count"], 0)
+        time.sleep(0.01)
+        later = int(time.time() * 1000) + 5
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,result_success,created_at,updated_at)
+            VALUES('scan-run',?,'ACCEPTED',1,?,?)""", (tid, later, later))
+        time.sleep(0.01)
+        scanned = self.tasks.outbox()
+        self.assertEqual([item["run_id"] for item in scanned["entries"]], ["scan-run"])
 
     def test_backup_max_age_env_and_validation(self):
         directory = self.tasks.state / "backups"

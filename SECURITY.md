@@ -31,17 +31,31 @@ What this project assumes and what it will not protect against:
   `workbuddy.db` under `%USERPROFILE%\.workbuddy-ai`, and stores full snapshots under
   `%LOCALAPPDATA%\WorkBuddyMCP\backups`. Those snapshots contain private task and
   session data. Directory permissions are the ones WorkBuddy already uses; there is
-  no additional encryption.
+  no additional encryption. The state directory also holds `audit.jsonl` (write tool
+  name, task ID, outcome code and count fields; never prompt, task name or output text)
+  and the `outbox/` directory plus `outbox-state.json` (completion metadata only:
+  task ID/name, run ID, status, success/failure codes and timestamps). Audit can be
+  disabled with `WORKBUDDY_MCP_AUDIT=false`. `scripts/restore.py` validates a snapshot
+  and saves a `before-restore-*.db` safety snapshot before overwriting the live
+  database, and refuses while WorkBuddy appears to be running or the database is locked
+  unless `--force` is given.
 - **Untrusted model output.** Prompts, results and evidence returned by `wb_get` are
   untrusted text. The server never executes, resolves or follows content returned by
   WorkBuddy. A client that treats that text as instructions can still be influenced
   by model output; this is a prompt-injection risk of the client, not of the bridge.
+  To limit that risk, `wb_enable`, `wb_run_once` and `wb_delete` ask the user through
+  MCP elicitation when the client supports it, and otherwise fail with
+  `CONFIRMATION_REQUIRED` until the caller passes `confirmed=true` after explicit user
+  approval. A client that always passes `confirmed=true` or auto-approves elicitation
+  bypasses this safeguard and must be trusted.
 - **No network.** The server speaks stdio only. It opens no port, sends no telemetry
   and uses no credentials. The CLI spawns a local child process with a standard
   environment.
 - **Explicit write mode.** Only read tools are registered unless `--write` is passed.
   A checked snapshot is taken before the first write of a batch and refreshed after each
-  successful commit.
+  successful commit. Read-only mode writes no WorkBuddy database rows; local state files
+  (outbox notifications when `wb_wait` observes a finished run, `wb_outbox` and
+  `wb_backups` metadata scans) may still be maintained under the state directory.
 - **Fail closed.** A changed task or dependency table, an unexpected trigger, an
   ambiguous account or a task whose name prefix or workspace changed is rejected rather
   than guessed.
@@ -58,5 +72,6 @@ MCP client. Report those to the respective vendor.
 
 - Give write access to trusted MCP clients only.
 - Keep `%LOCALAPPDATA%\WorkBuddyMCP\backups` and task folders private; they are not
-  sandboxed.
+  sandboxed. Do not share snapshots, `audit.jsonl` or outbox files as if they were
+  redacted reports; use `wb_doctor(redact=true)` before sharing diagnostics.
 - Do not put credentials in prompts, logs or command lines.

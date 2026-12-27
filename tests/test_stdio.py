@@ -1,21 +1,26 @@
 """Exercise MCP across two processes with a shared, disposable profile."""
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import uuid
 from pathlib import Path
 from unittest.mock import patch
 
+from mcp import ClientSession, types
+from mcp.client.stdio import StdioServerParameters, get_default_environment, stdio_client
 from pydantic import AnyUrl
 
-from workbuddy_mcp.client import call, connect
+from workbuddy_mcp.client import ENV_PASSTHROUGH, call, connect
 from workbuddy_mcp.server import serve
 from workbuddy_mcp.tasks import SCHEMA, Tasks, encode_position
 from .fixtures import BridgeCase, TEST_HASHES
 
-READ = {"wb_get", "wb_list", "wb_models", "wb_doctor", "wb_wait"}
-WRITE = {"wb_create", "wb_configure", "wb_update", "wb_enable", "wb_pause", "wb_delete", "wb_run_once"}
+READ = {"wb_get", "wb_list", "wb_models", "wb_doctor", "wb_backups", "wb_outbox", "wb_wait"}
+WRITE = {"wb_create", "wb_configure", "wb_update", "wb_enable", "wb_pause", "wb_pause_all", "wb_delete",
+         "wb_run_once"}
+ROOT = Path(__file__).resolve().parent.parent
 
 
 class StdioTests(BridgeCase):
@@ -71,11 +76,23 @@ class StdioTests(BridgeCase):
             self.assertEqual(prompt_names, {"schedule_digest", "review_task"})
             message = await client.get_prompt("schedule_digest", {"topic": "AI 新闻"})
             self.assertIn("AI 新闻", message.messages[0].content.text)
-            self.assertEqual((await call(client, "wb_enable", task_id=tid))["status"], "ACTIVE")
-            once = await call(client, "wb_run_once", task_id=tid)
+            refused = await client.call_tool("wb_enable", {"task_id": tid})
+            self.assertTrue(refused.isError)
+            self.assertEqual(refused.structuredContent["code"], "CONFIRMATION_REQUIRED")
+            self.assertEqual(refused.structuredContent["details"]["action"], "wb_enable")
+            self.assertEqual((await call(client, "wb_get", task_id=tid))["status"], "PAUSED")
+            self.assertEqual((await call(client, "wb_enable", task_id=tid, confirmed=True))["status"], "ACTIVE")
+            unconfirmed = await client.call_tool("wb_run_once", {"task_id": tid})
+            self.assertTrue(unconfirmed.isError)
+            self.assertEqual(unconfirmed.structuredContent["code"], "CONFIRMATION_REQUIRED")
+            once = await call(client, "wb_run_once", task_id=tid, confirmed=True)
             self.assertEqual(once["status"], "ACTIVE")
             self.assertIsNone(once["baseline_run_id"])
             self.assertIn("previous_next_run_at", once)
+            paused_all = await call(client, "wb_pause_all")
+            self.assertEqual(paused_all["paused_count"], 1)
+            self.assertEqual([task["id"] for task in paused_all["paused"]], [tid])
+            self.assertEqual(paused_all["skipped_running"], [])
 
         # Only this test writes a synthetic result. The bridge reads it via wb_get.
         text = "内容" * 2100
@@ -99,6 +116,14 @@ class StdioTests(BridgeCase):
             self.assertFalse(waited["finished"])
             self.assertTrue(waited["timed_out"])
             self.assertEqual(waited["run"]["run_id"], "r")
+            backups = await call(client, "wb_backups", check=True)
+            self.assertGreaterEqual(backups["count"], 1)
+            self.assertIsNotNone(backups["latest"])
+            self.assertTrue(all(entry["ok"] for entry in backups["backups"]))
+            self.assertTrue(all(entry["quick_check"] == "ok" for entry in backups["backups"]))
+            outbox = await call(client, "wb_outbox")
+            self.assertEqual(outbox["count"], 0)
+            self.assertEqual(outbox["entries"], [])
             self.assertTrue((await call(client, "wb_doctor"))["ok"])
             redacted = await call(client, "wb_doctor", redact=True)
             self.assertTrue(redacted["redacted"])
@@ -135,11 +160,94 @@ class StdioTests(BridgeCase):
             self.assertEqual(page_doc["output"], second["runs"][0]["output"])
         async with connect(*args, "--write") as client:
             self.assertEqual((await call(client, "wb_pause", task_id=tid))["status"], "PAUSED")
-            self.assertTrue((await call(client, "wb_delete", task_id=tid))["deleted"])
+            self.assertTrue((await call(client, "wb_delete", task_id=tid, confirmed=True))["deleted"])
             self.assertEqual((await call(client, "wb_list"))["tasks"], [])
             deleted_doc = json.loads((await client.read_resource(AnyUrl("workbuddy://tasks/deleted"))).contents[0].text)
             deleted_row = next(task for task in deleted_doc["tasks"] if task["id"] == tid)
             self.assertTrue(deleted_row["deleted"])
+        audit_file = self.root / "state" / "audit.jsonl"
+        self.assertTrue(audit_file.exists())
+        entries = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines() if line]
+        logged = [entry["tool"] for entry in entries]
+        for tool in ("wb_create", "wb_configure", "wb_update", "wb_pause_all", "wb_enable",
+                     "wb_run_once", "wb_pause", "wb_delete"):
+            self.assertIn(tool, logged)
+        self.assertTrue(any(entry.get("outcome") == "ERROR" and entry.get("code") == "INVALID_SCHEDULE"
+                            for entry in entries))
+        self.assertTrue(all("time" in entry and "outcome" in entry for entry in entries))
+        self.assertNotIn("仅回答 OK", json.dumps(entries, ensure_ascii=False))
+
+    def test_invalid_defaults_env_reports_structured_error(self):
+        asyncio.run(self.exercise_invalid_defaults())
+
+    def test_elicitation_confirmation(self):
+        asyncio.run(self.exercise_elicitation())
+
+    async def exercise_elicitation(self):
+        tid = self.tasks.create("确认测试", "OK", self.when)["id"]
+        prompts = []
+        approve = {"value": False}
+
+        async def callback(context, params):
+            prompts.append(params.message)
+            if approve["value"]:
+                return types.ElicitResult(action="accept", content={"confirm": True})
+            return types.ElicitResult(action="decline")
+
+        args = ["-m", "tests.test_stdio", str(self.root)]
+        if SCHEMA == TEST_HASHES:
+            args.append("--synthetic")
+        env = {**get_default_environment(), "LOCALAPPDATA": os.environ["LOCALAPPDATA"]}
+        env.update({name: os.environ[name] for name in ENV_PASSTHROUGH if name in os.environ})
+        params = StdioServerParameters(command=sys.executable,
+                                       args=["-E", "-s", "-X", "utf8", *args, "--write"],
+                                       cwd=str(ROOT), env=env)
+        async with stdio_client(params) as (source, sink):
+            async with ClientSession(source, sink, elicitation_callback=callback) as client:
+                await client.initialize()
+                declined = await client.call_tool("wb_enable", {"task_id": tid})
+                self.assertTrue(declined.isError)
+                declined_data = declined.structuredContent or {}
+                self.assertEqual(declined_data["code"], "USER_DECLINED")
+                self.assertEqual(declined_data["details"]["elicitation_action"], "decline")
+                self.assertEqual(self.tasks.get(tid)["status"], "PAUSED")
+                approve["value"] = True
+                enabled = await client.call_tool("wb_enable", {"task_id": tid})
+                self.assertFalse(enabled.isError)
+                self.assertEqual((enabled.structuredContent or {})["status"], "ACTIVE")
+                self.assertEqual(self.tasks.get(tid)["status"], "ACTIVE")
+                self.assertEqual(len(prompts), 2)
+                self.assertIn(tid, prompts[0])
+                self.assertIn("wb_enable", prompts[0])
+                triggered = await client.call_tool("wb_run_once", {"task_id": tid})
+                self.assertFalse(triggered.isError)
+                self.assertEqual((triggered.structuredContent or {})["status"], "ACTIVE")
+                await call(client, "wb_pause", task_id=tid)
+                deleted = await client.call_tool("wb_delete", {"task_id": tid})
+                self.assertFalse(deleted.isError)
+                self.assertTrue((deleted.structuredContent or {})["deleted"])
+                self.assertEqual(len(prompts), 4)
+
+    async def exercise_invalid_defaults(self):
+        args = ["-m", "tests.test_stdio", str(self.root)]
+        if SCHEMA == TEST_HASHES:
+            args.append("--synthetic")
+        with patch.dict(os.environ, {"WORKBUDDY_MCP_DEFAULT_THINKING": "maybe"}):
+            async with connect(*args, "--write") as client:
+                result = await client.call_tool("wb_models", {})
+                self.assertTrue(result.isError)
+                self.assertEqual(result.structuredContent["code"], "INVALID_CONFIGURATION")
+                self.assertEqual(result.structuredContent["details"]["env"],
+                                 "WORKBUDDY_MCP_DEFAULT_THINKING")
+                report = await call(client, "wb_doctor")
+                self.assertFalse(report["ok"])
+                self.assertFalse(report["models"]["ok"])
+                self.assertEqual(report["models"]["reason"], "INVALID_CONFIGURATION")
+                self.assertEqual(report["models"]["defaults_error"]["code"], "INVALID_CONFIGURATION")
+                created = await client.call_tool("wb_create", {"name": "x", "prompt": "OK",
+                                                               "when": self.when})
+                self.assertTrue(created.isError)
+                self.assertEqual(created.structuredContent["code"], "INVALID_CONFIGURATION")
 
 
 if __name__ == "__main__":

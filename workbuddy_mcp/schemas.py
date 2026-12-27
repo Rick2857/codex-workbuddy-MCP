@@ -1,9 +1,15 @@
 """Structured output models. FastMCP derives each tool's outputSchema from these."""
+from typing import Any
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
 class _Model(BaseModel):
     model_config = ConfigDict(protected_namespaces=(), extra="ignore", populate_by_name=True)
+
+
+class ConfirmRequest(BaseModel):
+    confirm: bool = Field(description="Set true only to confirm this action for the user")
 
 
 class RuntimeInfo(_Model):
@@ -34,6 +40,8 @@ class RunInfo(_Model):
     evidence_truncated: bool = False
     runtime: RuntimeInfo | None = None
     parse_errors: list[str] | None = None
+    stale: bool = False
+    stale_seconds: int | None = None
 
 
 class TaskSummary(_Model):
@@ -87,6 +95,20 @@ class DeleteResult(_Model):
     deleted: bool
 
 
+class SkippedTask(_Model):
+    id: str
+    name: str = ""
+    status: str | None = None
+    reason: str = ""
+
+
+class PauseAllResult(_Model):
+    paused: list[TaskSummary] = Field(default_factory=list)
+    skipped_running: list[SkippedTask] = Field(default_factory=list)
+    paused_count: int = 0
+    skipped_count: int = 0
+
+
 class ListResult(_Model):
     version: str
     writable: bool
@@ -138,6 +160,7 @@ class ModelCheck(_Model):
     ok: bool = False
     count: int = 0
     reason: str | None = None
+    defaults_error: dict[str, Any] | None = None
 
 
 class DriftedTask(_Model):
@@ -147,10 +170,22 @@ class DriftedTask(_Model):
     reason: str = ""
 
 
+class StaleRun(_Model):
+    task_id: str
+    run_id: str | None = None
+    status: str | None = None
+    age_seconds: int = 0
+    reason: str = ""
+
+
 class TaskCounts(_Model):
     owned: int = 0
     active: int = 0
     paused: int = 0
+    running: int = 0
+    stale_running: int = 0
+    stale_running_runs: list[StaleRun] = Field(default_factory=list)
+    stale_reason: str | None = None
     drifted: int = 0
     drifted_active: int = 0
     drifted_tasks: list[DriftedTask] = Field(default_factory=list)
@@ -160,6 +195,44 @@ class BackupCheck(_Model):
     count: int = 0
     latest: str | None = None
     latest_age_seconds: int | None = None
+
+
+class BackupInfo(_Model):
+    name: str
+    size_bytes: int = 0
+    mtime_ms: int = 0
+    age_seconds: int = 0
+    quick_check: str | None = None
+    schema_ok: bool | None = None
+    schema_reason: str | None = None
+    ok: bool | None = None
+    reason: str | None = None
+
+
+class BackupListResult(_Model):
+    count: int = 0
+    latest: str | None = None
+    backups: list[BackupInfo] = Field(default_factory=list)
+
+
+class OutboxEntry(_Model):
+    id: str | None = None
+    task_id: str
+    task_name: str = ""
+    run_id: str
+    status: str | None = None
+    result_success: int | None = None
+    failure_code: str | None = None
+    reason_code: str | None = None
+    created_at: int | None = None
+    updated_at: int | None = None
+    detected_at_ms: int | None = None
+
+
+class OutboxResult(_Model):
+    count: int = 0
+    entries: list[OutboxEntry] = Field(default_factory=list)
+    acked: int = 0
 
 
 class BudgetCheck(_Model):
@@ -198,9 +271,10 @@ class DoctorResult(_Model):
 
 
 __all__ = [
-    "AccountCheck", "BackupCheck", "BudgetCheck", "CreateResult", "DatabaseCheck", "DeleteResult", "DoctorResult",
-    "DriftedTask",
-    "ListResult", "ModelCheck", "ProfileCheck", "RunInfo", "RunOnceResult", "RuntimeInfo", "SchemaCheck",
-    "TableCheck", "TaskCounts", "TaskDetail", "TaskSummary", "TriggerCheck", "VersionCheck",
+    "AccountCheck", "BackupCheck", "BackupInfo", "BackupListResult", "BudgetCheck", "CreateResult",
+    "DatabaseCheck", "DeleteResult", "DoctorResult", "DriftedTask", "OutboxEntry", "OutboxResult",
+    "ListResult", "ModelCheck", "PauseAllResult", "ProfileCheck", "RunInfo", "RunOnceResult", "RuntimeInfo",
+    "SchemaCheck", "SkippedTask", "StaleRun", "TableCheck", "TaskCounts", "TaskDetail", "TaskSummary", "TriggerCheck",
+    "VersionCheck",
     "WaitResult",
 ]

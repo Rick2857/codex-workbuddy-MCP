@@ -8,6 +8,8 @@
 - `workbuddy_mcp/scheduling.py` 负责排期解析与时间换算。
 - `workbuddy_mcp/backups.py` 负责校验过的数据库快照与备份轮换。
 - `workbuddy_mcp/budget.py` 解析可选每日积分预算和本地日界。
+- `workbuddy_mcp/audit.py` 向状态目录追加写入审计日志（仅元数据，无提示词/任务名/正文）。
+- `workbuddy_mcp/outbox.py` 维护本地完成通知（`outbox/` 文件与 `outbox-state.json` 水位）。
 - `workbuddy_mcp/models.py` 读取模型清单并校验默认值及逐项覆盖；推理档位完全来自清单，桥接默认值可由 `WORKBUDDY_MCP_DEFAULT_*` 环境变量覆盖。
 - `workbuddy_mcp/client.py` 启动子进程，通过 MCP 调用同一套工具。仓库根目录保留两个旧脚本入口。
 - `workbuddy_mcp/errors.py` 定义稳定错误码，报错文本形如 `CODE: 说明`。
@@ -16,12 +18,13 @@
 
 ## 日常检查
 
-贡献流程与提交要求见 `CONTRIBUTING.md`，下面的命令与 CI 一致。使用 Windows、uv 和 Python 3.10。依赖由 `pyproject.toml` 声明，`uv.lock` 固定完整解析结果；ruff 与 mypy 位于锁定的 `dev` 依赖组。
+贡献流程与提交要求见 `CONTRIBUTING.md`，下面的命令与 CI 一致。测试使用 Windows、uv 和 Python 3.10–3.13 矩阵（lint 固定 3.10）。依赖由 `pyproject.toml` 声明，`uv.lock` 固定完整解析结果；ruff、mypy 与 coverage 位于锁定的 `dev` 依赖组。
 
 ```powershell
 uv sync --locked --python 3.10
 uv pip check
-uv run --locked python -X utf8 -m unittest -v
+uv run --locked coverage run -m unittest -v
+uv run --locked coverage report
 uv run --locked ruff check .
 uv run --locked mypy
 uv build
@@ -33,6 +36,10 @@ uv build
 
 本轮（0.2.2）新增测试覆盖：`WORKBUDDY_MCP_DAILY_CREDIT_LIMIT` 本地日界积分统计、预算超限时 `wb_doctor.budget` 与 `wb_enable`/`wb_run_once` 拒绝、无效预算配置、`wb_doctor(redact=true)` 脱敏、`WORKBUDDY_MCP_BACKUP_MAX_AGE_DAYS` 清理及校验、`wb_wait` 的 `cancel_event`/`after_created_at_ms`、stdio 资源任务分页与异步 `wb_wait` 调用。`wb_list`/doctor 只读取摘要列而不读取 prompt 文本。
 
+本轮改进新增测试覆盖：非法 `WORKBUDDY_MCP_DEFAULT_*` 在子进程中启动不崩溃、`wb_doctor.models.defaults_error`、`wb_models` 与创建调用返回结构化 `INVALID_CONFIGURATION`；`wb_pause_all` 仅暂停归属 ACTIVE 任务并跳过运行中任务；多星期组合（如 `MO,WE,FR`）规范化、启用与幂等创建；`audit.jsonl` 记录写工具与错误码且不含提示词正文；`wb_backups(check=true)` 校验快照；`scripts/restore.py` 的确认、运行中进程、损坏快照、账号匹配、恢复前安全快照与恢复正常路径；卡住 run 的 doctor/get 标记、阈值与脱敏；`wb_wait` 写入发件箱、`wb_outbox` 去重/水位/确认；MCP elicitation 的接受/拒绝路径以及无 elicitation 客户端返回 `CONFIRMATION_REQUIRED`。stdio 测试断言工具集合更新为 15 个。
+
+2026-12-27 对一台已登录 WorkBuddy 5.13.4 的本机真实数据库做了只读结构核对（不读取提示词/输出正文）：`automation_runs` 观察到的状态为 `ACCEPTED` 且 `result_success` 非空；`automation_runtime_state` 全部 `running=0`；`credit_json` 的 87 条非空样本均为扁平的“模型 ID → int/float”映射，无嵌套；数据库为 WAL 模式。另外在 5.13.4 安装包的 `edge-sync` 代码中核对到 `parseRRule` 用 `parseClampedInt(map.get("BYHOUR"), 0, 23, 0)` 解析单个 `BYHOUR`、`parseByDay` 解析多个 `BYDAY`，因此多星期组合与原生兼容，而一天多次需要拆成多个任务。上述真实数据仅用于核对结构，未写入真实库。
+
 若需验证原版表结构，可把当前终端的 `WB_TEST_SCHEMA_DB` 指向已完成的、静态的 5.12.5 或 5.13.4 数据库备份，再运行同一组测试。测试以只读方式打开备份，保留生产哈希校验，只复制三张任务表的定义。不要指定运行中的数据库。测试后移除该环境变量。若表结构不匹配，先看 `wb_doctor` 或 `schema_diff.py` 给出的原因再调查。
 
 ## 可选的本机验证
@@ -43,6 +50,7 @@ uv build
 | --- | --- |
 | `scripts/verify.py` | 只读检查当前账号，在临时完整数据库副本中写入测试任务并验证清理。需要已登录的本地配置和足够磁盘空间 |
 | `scripts/verify.py --live` | **向真实 WorkBuddy 派发一条任务，可能产生费用。** 用 `wb_wait` 等新 run 进入终止态并核对真实输出/成功状态；写入或覆盖 `live-check.json`，结束时尝试暂停并软删除测试任务 |
+| `scripts/restore.py <快照> --yes` | **覆盖当前 WorkBuddy 数据库。** 先完全退出 WorkBuddy；脚本校验快照、探测占用、保存 `before-restore-*.db` 安全快照后再恢复并复核。`--force` 仅跳过进程名检查 |
 | `scripts/audit.py` | 根据本地 `live-check.json` 核对运行记录和助手回复，在副本中重放结果并写入 `run-proof.json` |
 | `scripts/audit_model.py` | 复核历史定时计算实验，依赖该次的本地 `model-live.json`、请求日志和对应会话，写入 `model-proof.json` |
 | `scripts/schema_diff.py <静态副本>` | 对比备份中的三张任务表 DDL 与已验证哈希，并给出桥接是否接受的结论：哈希命中为 `verified`，仅新增兼容列为 `compatible`，缺列/类型/必填列/触发器会打印 `refused` 原因并以退出码 1 结束；`--baseline` 可加一份旧副本输出 DDL 差异。WorkBuddy 升级后先用它看清变化 |

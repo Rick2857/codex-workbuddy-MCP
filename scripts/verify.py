@@ -45,9 +45,9 @@ async def verify(tasks, args, live):
 
     async with connect(*args) as client:
         tools = sorted(t.name for t in (await client.list_tools()).tools)
-        require(tools == ["wb_configure", "wb_create", "wb_delete", "wb_doctor", "wb_enable",
-                          "wb_get", "wb_list", "wb_models", "wb_pause", "wb_run_once",
-                          "wb_update", "wb_wait"], "tools/list")
+        require(tools == ["wb_backups", "wb_configure", "wb_create", "wb_delete", "wb_doctor", "wb_enable",
+                          "wb_get", "wb_list", "wb_models", "wb_outbox", "wb_pause", "wb_pause_all",
+                          "wb_run_once", "wb_update", "wb_wait"], "tools/list")
         initial = await call(client, "wb_list")
         record("mcp_initialized", version=initial["version"], live=live, tools=tools)
         require(initial["writable"], "not writable")
@@ -66,7 +66,7 @@ async def verify(tasks, args, live):
             require(readback["status"] == "PAUSED" and readback["next_run_at"] is None
                     and readback["prompt"] == prompt and not readback["runs"], "paused readback")
             require(inspect_db(tasks, tid, marker)["paused"], "independent readback")
-            active = await call(client, "wb_enable", task_id=tid)
+            active = await call(client, "wb_enable", task_id=tid, confirmed=True)
             require(active["status"] == "ACTIVE" and active["next_run_at"] == active["scheduled_at"], "enable")
             require((await call(client, "wb_get", task_id=tid))["next_run_at"] == active["scheduled_at"], "next run")
             record("enabled_and_read_back", due=active["next_run_at"])
@@ -89,7 +89,7 @@ async def verify(tasks, args, live):
                 require(runs and runs[0]["kind"] == "scheduled" and runs[0].get("output", "").strip() == marker
                         and proof["runs"][0]["marker_seen"], "Expected exact scheduled output")
             else:
-                early = await client.call_tool("wb_delete", {"task_id": tid})
+                early = await client.call_tool("wb_delete", {"task_id": tid, "confirmed": True})
                 require(early.isError, "active delete allowed")
                 await call(client, "wb_pause", task_id=tid)
                 spec = dict(model_id="deepseek-v4.1-flash", thinking=True, reasoning_effort="max")
@@ -105,7 +105,7 @@ async def verify(tasks, args, live):
                     saved = await call(client, "wb_configure", task_id=tid, context_window="1M", **spec)
                     require(saved["context_window"] == 1000000 and saved["thinking"] is True
                             and saved["reasoning_effort"] == "max", "model setup")
-                    await call(client, "wb_enable", task_id=tid)
+                    await call(client, "wb_enable", task_id=tid, confirmed=True)
                     record("model_preset", **saved)
                 switchable = next((m for m in choices if m["can_disable_thinking"]), None)
                 if switchable:
@@ -117,7 +117,7 @@ async def verify(tasks, args, live):
                     record("thinking_off_on_copy", model_id=disabled["model_id"], thinking=disabled["thinking"])
         finally:
             await call(client, "wb_pause", task_id=tid)
-            await call(client, "wb_delete", task_id=tid)
+            await call(client, "wb_delete", task_id=tid, confirmed=True)
             final = await call(client, "wb_list")
             require(tid not in [t["id"] for t in final["tasks"]], "deleted task visible")
             cleanup = inspect_db(tasks, tid, marker)
@@ -129,8 +129,10 @@ async def verify(tasks, args, live):
 async def main(live):
     tasks = Tasks()
     async with connect("server.py") as client:
-        require({t.name for t in (await client.list_tools()).tools} == {"wb_doctor", "wb_get", "wb_list",
-                                                                        "wb_models", "wb_wait"}, "readonly tools")
+        require({t.name for t in (await client.list_tools()).tools} == {"wb_backups", "wb_doctor", "wb_get",
+                                                                        "wb_list", "wb_models", "wb_outbox",
+                                                                        "wb_wait"},
+                "readonly tools")
         require(not (await call(client, "wb_list"))["writable"], "readonly server")
     if live:
         await verify(tasks, ["-m", "workbuddy_mcp.server", "--write"], True)

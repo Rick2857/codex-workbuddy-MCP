@@ -6,6 +6,67 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `wb_pause_all` (CLI `pause-all`): pause every ACTIVE bridge task, reporting queued or
+  running tasks as `skipped_running` instead of interrupting them; intended as an
+  emergency stop or after the daily credit budget is exceeded.
+- `wb_backups` (CLI `backups --check`): list bridge snapshots newest first; `check=true`
+  runs read-only `quick_check` and the schema gate for each snapshot.
+- `scripts/restore.py`: validated, confirmation-gated restore of a bridge snapshot. It
+  verifies the snapshot (quick_check, schema gate, account directory), refuses while the
+  live database is locked or WorkBuddy appears to be running (unless `--force`), takes a
+  `before-restore-*.db` safety snapshot, restores with the SQLite backup API and
+  re-verifies the result.
+- Append-only write audit at `<state>/audit.jsonl` recording time, tool name, task ID,
+  outcome/error code, detail keys and count/status summaries for the eight write tools;
+  never prompt, task name or output text. Disable with `WORKBUDDY_MCP_AUDIT=false`.
+- Local completion outbox: `wb_wait` records a metadata-only notification for each
+  finished run; new `wb_outbox(ack=true)` scans completed bridge runs since a watermark
+  (first scan looks back 24 hours), lists pending entries and optionally acknowledges
+  (deletes) them. No network and no background process.
+- Suspect stuck-run detection: `wb_get.runs[].stale` / `stale_seconds` for
+  `QUEUED`/`IN_PROGRESS` runs whose last update exceeds
+  `WORKBUDDY_MCP_STALE_RUN_MINUTES` (default 30); `wb_doctor.tasks` adds `running`,
+  `stale_running`, `stale_running_runs` and `stale_reason`. `wb_doctor(redact=true)` also
+  masks stale run task IDs and run IDs.
+- Multi-weekday schedules: `repeat` accepts comma combinations such as `MO,WE,FR`
+  (normalized to MO–SU order and de-duplicated) in addition to `daily`, `weekdays` and a
+  single weekday code. One-day multiple times are not natively supported by WorkBuddy
+  `parseRRule` (single `BYHOUR`/`BYMINUTE`); create one task per time.
+- User confirmation for `wb_enable`, `wb_run_once` and `wb_delete`: with default
+  `confirmed=false` the server asks through MCP elicitation when the client supports it
+  (`USER_DECLINED` on decline/cancel); otherwise it returns `CONFIRMATION_REQUIRED`.
+  Callers retry with `confirmed=true` only after explicit user approval. CLI `enable`,
+  `delete` and `run-once` require `--yes`.
+- CI test matrix for Python 3.10–3.13 with `coverage` reporting; `coverage` added to the
+  locked dev dependency group.
+
+### Changed
+
+- Invalid `WORKBUDDY_MCP_DEFAULT_*` values no longer raise `RuntimeError` at import and
+  crash server startup: the process starts, `wb_doctor.models` reports
+  `reason=INVALID_CONFIGURATION` plus `defaults_error` (variable name and raw value), and
+  `wb_models` or default-dependent create/configure calls return structured
+  `INVALID_CONFIGURATION`. `task_defaults_from_env` now raises `BridgeError` instead of
+  `RuntimeError`.
+- `mcp` and `pydantic` dependency pins became bounded ranges (`mcp>=1.30.0,<2`,
+  `pydantic>=2.14.4,<3`); `uv.lock` still resolves mcp 1.30.0 and pydantic 2.14.4.
+- README (Chinese and English), SECURITY and tool descriptions document the new tools,
+  environment variables, error codes, audit/outbox/backup behavior, the verified
+  `credit_json` flat model-id-to-number shape and the native single-`BYHOUR` limitation.
+- Added `docs/acp-backend-evaluation.md` evaluating ACP/native-interface runners against
+  the existing SQLite scheduler backend and recommending an optional adapter instead of
+  replacing the database implementation; recorded the real-database structural checks
+  and the WorkBuddy `parseRRule` single-`BYHOUR` finding in `docs/verification.md`.
+
+### Fixed
+
+- `wb_doctor` no longer crashes when the account check is skipped or fails
+  (`stale_reason` key now always present in `tasks`).
+- `wb_get` always includes `stale=false` for runs that are not suspect, so callers do
+  not need to distinguish missing from false.
+
 ## [0.2.3] - 2026-12-26
 
 ### Fixed

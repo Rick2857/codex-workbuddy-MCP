@@ -12,11 +12,12 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import get_default_environment, stdio_client
 
 HERE = Path(__file__).resolve().parent.parent
-TOOLS = {"run-once": "wb_run_once"}
+TOOLS = {"run-once": "wb_run_once", "pause-all": "wb_pause_all"}
 ENV_PASSTHROUGH = ("WORKBUDDY_MCP_PROFILE", "WORKBUDDY_MCP_STATE", "WORKBUDDY_MCP_DEFAULT_MODEL",
                    "WORKBUDDY_MCP_DEFAULT_THINKING", "WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT",
                    "WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW", "WORKBUDDY_MCP_DAILY_CREDIT_LIMIT",
-                   "WORKBUDDY_MCP_BACKUP_MAX_AGE_DAYS")
+                   "WORKBUDDY_MCP_BACKUP_MAX_AGE_DAYS", "WORKBUDDY_MCP_AUDIT",
+                   "WORKBUDDY_MCP_STALE_RUN_MINUTES")
 
 
 @asynccontextmanager
@@ -50,6 +51,8 @@ async def run():
     doctor = commands.add_parser("doctor")
     doctor.add_argument("--deep", action="store_true")
     doctor.add_argument("--redact", action="store_true")
+    commands.add_parser("backups").add_argument("--check", action="store_true")
+    commands.add_parser("outbox").add_argument("--ack", action="store_true")
     commands.add_parser("models").add_argument("--model-id")
     create = commands.add_parser("create", help="Create a PAUSED task")
     for arg in ("name", "prompt", "when"):
@@ -78,8 +81,15 @@ async def run():
     get.add_argument("--runs-cursor", help="previous next_runs_cursor to read older runs")
     get.add_argument("--include-deleted", action=argparse.BooleanOptionalAction, default=False)
     for action in ("enable", "pause", "delete"):
-        commands.add_parser(action).add_argument("task_id")
-    commands.add_parser("run-once", help="Ask WorkBuddy for one immediate run").add_argument("task_id")
+        command = commands.add_parser(action)
+        command.add_argument("task_id")
+        if action in ("enable", "delete"):
+            command.add_argument("--yes", action="store_true",
+                                 help="confirm after explicit user approval (required for enable/delete)")
+    commands.add_parser("pause-all", help="Pause all ACTIVE bridge tasks")
+    once = commands.add_parser("run-once", help="Ask WorkBuddy for one immediate run")
+    once.add_argument("task_id")
+    once.add_argument("--yes", action="store_true", help="confirm this run may spend credits")
     wait = commands.add_parser("wait", help="Wait for a run newer than a baseline to finish")
     wait.add_argument("task_id")
     wait.add_argument("--after-run-id")
@@ -88,7 +98,10 @@ async def run():
     wait.add_argument("--timeout-seconds", type=int, default=60)
     options = vars(parser.parse_args())
     action = options.pop("action")
-    args = [] if action in ("list", "get", "models", "doctor", "wait") else ["--write"]
+    confirmed = options.pop("yes", False)
+    if confirmed:
+        options["confirmed"] = True
+    args = [] if action in ("list", "get", "models", "doctor", "backups", "outbox", "wait") else ["--write"]
     error = None
     async with connect("-m", "workbuddy_mcp.server", *args) as session:
         try:
