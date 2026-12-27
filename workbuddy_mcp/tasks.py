@@ -439,7 +439,14 @@ class Tasks:
                     drifted=drift is not None, drift_reason=drift)
 
     def models(self, model_id=None):
-        defaults = current_defaults()
+        defaults = None
+        defaults_error = None
+        try:
+            defaults = current_defaults()
+        except BridgeError as error:
+            if error.code != "INVALID_CONFIGURATION":
+                raise
+            defaults_error = {"code": error.code, "message": error.message, "details": dict(error.details)}
         with self.connect():
             choices = catalog(self.profile)
         if model_id is not None:
@@ -447,8 +454,13 @@ class Tasks:
             if key not in choices:
                 raise BridgeError("MODEL_UNKNOWN", "模型不在当前定时任务清单中",
                                   {"model_id": model_id, "available": sorted(choices)})
-            return dict(choices[key], bridge_defaults=defaults.copy())
-        return {"models": list(choices.values()), "bridge_defaults": defaults.copy()}
+            result = dict(choices[key], bridge_defaults=defaults.copy() if defaults is not None else None)
+        else:
+            result = {"models": list(choices.values()),
+                      "bridge_defaults": defaults.copy() if defaults is not None else None}
+        if defaults_error is not None:
+            result["bridge_defaults_error"] = defaults_error
+        return result
 
     def listable(self, row, include_deleted=False, include_drifted=False):
         if row["deleted_at"] is not None and not include_deleted:
@@ -846,6 +858,42 @@ class Tasks:
                                      "credited_runs": credited}
             return preview
 
+    def create_times(self, name, prompt, times, repeat="daily", model_id=None, thinking=None,
+                     reasoning_effort=None, context_window=None, group_id=None):
+        """Create one independent PAUSED task per local HH:MM (native rrule has a single BYHOUR)."""
+        check_name(name)
+        check_prompt(prompt)
+        if not isinstance(times, (list, tuple)) or not 1 <= len(times) <= 12:
+            raise BridgeError("INVALID_ARGUMENT", "times 必须是 1–12 个本地 HH:MM 时间")
+        cleaned = []
+        for value in times:
+            if not isinstance(value, str) or not value.strip():
+                raise BridgeError("INVALID_ARGUMENT", "times 必须是 1–12 个本地 HH:MM 时间")
+            cleaned.append(value.strip())
+        if len(set(cleaned)) != len(cleaned):
+            raise BridgeError("INVALID_ARGUMENT", "times 不能包含重复时间")
+        if repeat == "once":
+            raise BridgeError("INVALID_SCHEDULE", "times 仅用于重复任务，单次任务请用 wb_create")
+        canonical = sorted(cleaned)
+        for value in canonical:
+            schedule(value, repeat)
+        resolve(self.profile, model_id, thinking, reasoning_effort, context_window)
+        if group_id is None:
+            group_id = str(uuid.uuid4())
+        else:
+            try:
+                group_id = str(uuid.UUID(group_id))
+            except (TypeError, ValueError):
+                raise BridgeError("INVALID_ARGUMENT", "group_id 必须是 UUID") from None
+        namespace = uuid.UUID(group_id)
+        tasks = []
+        for index, value in enumerate(canonical):
+            child_id = str(uuid.uuid5(namespace, f"{index}:{value}"))
+            tasks.append(self.create(name, prompt, value, repeat, model_id, thinking, reasoning_effort,
+                                     context_window, child_id))
+        return {"group_id": group_id, "tasks": tasks, "count": len(tasks),
+                "idempotent": all(task.get("idempotent", False) for task in tasks)}
+
     def change(self, task_id, action, *, model=None):
         if action not in ("enable", "pause", "delete", "configure"):
             raise BridgeError("INVALID_ARGUMENT", "不支持的操作")
@@ -1011,6 +1059,8 @@ class Tasks:
         while True:
             with self.connect() as (db, uid):
                 self.lookup(db, uid, task_id)
+                # Verified on real 5.13.4 data: terminal rows are ACCEPTED with non-null
+                # result_success, and interrupted=true rows also carried non-null result_success.
                 finished_row = db.execute(query + """ AND result_success IS NOT NULL
                                                        AND status NOT IN ('QUEUED','IN_PROGRESS')
                                                        ORDER BY created_at DESC, thread_id DESC LIMIT 1""",

@@ -74,3 +74,8 @@ Tasks (SQLite scheduler)         AcpRunner (optional)
 1. **现在**：保留当前 DB 实现，不引入 ACP 依赖；用 `wb_pause_all`、卡住 run 检测与本地发件箱补足运维体验。
 2. **下一步**：在 issue/文档中收集用户对实时触发与取消的需求；若需求明确，按方案 B 先做只读探测与取消 spike，保持可选、失败可回退。
 3. **不要做**：在 SQLite 层伪造取消状态、用 ACP 传递任意 SQL、把远程访问/多账号纳入范围。
+
+## 已完成的只读探测（2026-12-27）
+
+- 新增 `wb_acp_status`（CLI `acp-status`）与 `workbuddy_mcp/acp.py`：仅检查 WorkBuddy 进程名、`editor-sdk-recent-port.json` 是否存在及其**键名**/数字候选端口、`wbipc` 条目名；不打开 socket、不做 ACP 握手/认证、不返回发现文件中的 token/密码值，`verified` 恒为 false。
+- 本机未运行 WorkBuddy 时实测 `wbipc` 为空且 `editor-sdk-recent-port.json` 不存在；因此 ACP 端口发现、协议版本、认证与取消能力仍需在运行中的 WorkBuddy 上单独验证，不在本次改动中声称可用。

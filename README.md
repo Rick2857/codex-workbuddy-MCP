@@ -53,9 +53,11 @@ uv run --locked codex-workbuddy-mcp-client list
 | `wb_get` | `get` | 查看提示词、工作目录与运行历史：正文/证据按预算分页截断，旧 run 用 `runs_cursor` 翻页，`include_deleted=true` 可读已软删除任务，runtime 含实际用量/积分（如可得） |
 | `wb_doctor` | `doctor` | 自检版本、表结构、触发器、账号、模型清单、备份、任务数、漂移任务、运行中/疑似卡住的任务与本地预算；`--deep` 的 quick_check 失败会计入 `ok`，`--redact` 脱敏分享用字段 |
 | `wb_backups` | `backups` | 列出状态目录下的数据库快照；`check=true`/`--check` 对每份快照只读执行 quick_check 与结构校验 |
-| `wb_outbox` | `outbox` | 读取/确认本地完成通知（仅元数据，不含正文）；`ack=true`/`--ack` 读取后删除 |
+| `wb_outbox` | `outbox` | 读取/确认本地完成通知（仅元数据，不含正文）；`ack=true`/`--ack` 读取后删除；已通知/已确认的 run 指纹持久化，之后不会被重复通知 |
+| `wb_acp_status` | `acp-status` | 只读 ACP/原生发现探针：报告 WorkBuddy 进程、发现文件键名与候选端口，不连接、不握手、不输出密钥 |
 | `wb_wait` | `wait` | 只读等待：等待 `after_run_id` 之后的新 run 进入终止态，返回 run 概览（不含正文）；可选 `after_created_at_ms` 与 MCP 取消失效轮询；检测到完成时自动写入本地发件箱 |
 | `wb_create` | `create` | 创建暂停的任务；传 `task_id` 可幂等重试 |
+| `wb_create_times` | `create-times` | 按多个本地 `HH:MM`（1–12 个不重复时间）创建一组独立暂停任务，每个时间一个任务；传 `group_id` 可幂等重试；不做自动级联 |
 | `wb_configure` | `configure` | 整体替换暂停任务的模型设置，保留排期和提示词 |
 | `wb_update` | `update` | 修改暂停任务的标题、提示词或排期 |
 | `wb_enable` | `enable --yes` | 启用任务并计算下次执行时间；已 ACTIVE 也会复查权限、目录和模型设置；默认需要用户确认 |
@@ -64,7 +66,7 @@ uv run --locked codex-workbuddy-mcp-client list
 | `wb_pause_all` | `pause-all` | 一键暂停所有 ACTIVE 的桥接任务（不打断排队/运行中的任务，并在结果中列出被跳过的任务） |
 | `wb_delete` | `delete --yes` | 软删除已暂停任务，保留历史与文件；默认需要用户确认 |
 
-前六项为只读工具（`wb_models`、`wb_list`、`wb_get`、`wb_doctor`、`wb_backups`、`wb_wait`），其余八项需要写入权限；`wb_outbox` 不读写 WorkBuddy 数据库，只维护状态目录下的发件箱文件，因此只读模式下也可用。命令行客户端会根据子命令启动对应模式的临时服务。原有 `python server.py [--write]` 与 `python client.py <子命令>` 入口仍可使用。
+前七项为只读工具（`wb_models`、`wb_list`、`wb_get`、`wb_doctor`、`wb_backups`、`wb_acp_status`、`wb_wait`），其余九项需要写入权限；`wb_outbox` 不读写 WorkBuddy 数据库，只维护状态目录下的发件箱文件，因此只读模式下也可用。命令行客户端会根据子命令启动对应模式的临时服务。原有 `python server.py [--write]` 与 `python client.py <子命令>` 入口仍可使用。
 
 **写操作确认**：`wb_enable`、`wb_run_once`、`wb_delete` 默认要求用户确认。服务端**先做只读预检**：任务不存在、漂移、排队/运行中、状态不符（如删除未暂停任务、运行未启用任务）或预算超限会直接返回原有错误（`TASK_NOT_FOUND` / `TASK_DRIFTED` / `TASK_BUSY` / `TASK_STATE` / `BUDGET_EXCEEDED` 等），不会弹出确认；已 `ACTIVE` 且复查通过的 `wb_enable` 是无操作，也不弹确认。客户端支持 MCP elicitation 时，确认提示包含任务名称、状态、排期、启用后的下次执行时间、模型、本地预算（若启用）以及提示词摘要（不可信文本，仅供识别），用户拒绝或取消返回 `USER_DECLINED`；客户端不支持 elicitation 时返回 `CONFIRMATION_REQUIRED`，调用方必须先向用户展示任务并取得明确同意，再传入 `confirmed=true` 重试。命令行客户端对 `enable` / `delete` / `run-once` 需要 `--yes` 表示已获用户授权。
 
@@ -91,9 +93,9 @@ uv run --locked codex-workbuddy-mcp-client list
 
 ### 排期和模型
 
-- 单次任务使用 `repeat="once"` 和带时区的未来时间，例如 `2030-01-02T09:00:00+08:00`。重复任务使用系统本地时间 `HH:MM`，支持 `daily`、`weekdays`（周一至周五，忽略调休）、单个星期代码 `MO` 至 `SU`，或用逗号组合的多个星期（如 `MO,WE,FR`，会按 `MO` 至 `SU` 顺序规范化并去重）。返回的排期时间为 UTC，运行记录时间戳为 Unix 毫秒。**一天多次**：已核对 WorkBuddy 5.13.4 的 `parseRRule` 只按单个整数解析 `BYHOUR`/`BYMINUTE`，原生不支持一条规则里多个时间点；桥接不会自动拆分任务，请为每个时间创建一个任务（例如 `09:00` 与 `18:00` 各建一个），再分别启用。
+- 单次任务使用 `repeat="once"` 和带时区的未来时间，例如 `2030-01-02T09:00:00+08:00`。重复任务使用系统本地时间 `HH:MM`，支持 `daily`、`weekdays`（周一至周五，忽略调休）、单个星期代码 `MO` 至 `SU`，或用逗号组合的多个星期（如 `MO,WE,FR`，会按 `MO` 至 `SU` 顺序规范化并去重）。返回的排期时间为 UTC，运行记录时间戳为 Unix 毫秒。**一天多次**：已核对 WorkBuddy 5.13.4 的 `parseRRule` 只按单个整数解析 `BYHOUR`/`BYMINUTE`，原生不支持一条规则里多个时间点；桥接不把它伪装成单条规则，而提供 `wb_create_times`（CLI `create-times`）按多个时间创建一组**相互独立**的暂停任务（同一名称/提示词/重复规则，每个时间一个任务；传 `group_id` 可用确定性 UUID 幂等重试；不做自动级联更新/暂停/删除），逐个核对后再分别 `wb_enable`。
 - 默认使用 `deepseek-v4.1-flash`、`thinking=true`、`reasoning_effort="max"`、`context_window=1000000`。可逐项覆盖。换用其他模型时仅继承兼容设置。默认模型或档位不可用时会拒绝写入，请通过 `wb_models` 选择有效值。
-- 推理强度档位完全取自 WorkBuddy 模型清单，不再受内置档位列表限制。桥接默认值可用环境变量覆盖：`WORKBUDDY_MCP_DEFAULT_MODEL`、`WORKBUDDY_MCP_DEFAULT_THINKING`（true/false）、`WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT`（空或 none 表示不指定；thinking=false 时不能指定强度）、`WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW`（整数或十进制 K/M；空或 none 表示交给 WorkBuddy 原生默认）。`wb_models` 的 `bridge_defaults` 会反映覆盖后的值，MCP 指令里的默认值描述也会同步；CLI 客户端会把这些变量传给子服务。这些变量配置非法时服务不会崩溃：`wb_doctor.models.ok=false`、`reason=INVALID_CONFIGURATION`、`models.defaults_error` 给出变量名与原值，`wb_models` 及依赖默认模型设置的创建/配置调用返回结构化 `INVALID_CONFIGURATION`。
+- 推理强度档位完全取自 WorkBuddy 模型清单，不再受内置档位列表限制。桥接默认值可用环境变量覆盖：`WORKBUDDY_MCP_DEFAULT_MODEL`、`WORKBUDDY_MCP_DEFAULT_THINKING`（true/false）、`WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT`（空或 none 表示不指定；thinking=false 时不能指定强度）、`WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW`（整数或十进制 K/M；空或 none 表示交给 WorkBuddy 原生默认）。`wb_models` 的 `bridge_defaults` 会反映覆盖后的值，MCP 指令里的默认值描述也会同步；CLI 客户端会把这些变量传给子服务。这些变量配置非法时服务不会崩溃：`wb_doctor.models.ok=false`、`reason=INVALID_CONFIGURATION`、`models.defaults_error` 给出变量名与原值；`wb_models` 仍返回模型清单，把 `bridge_defaults` 置为 `null` 并附 `bridge_defaults_error`；调用时完整显式提供 `model_id`、`thinking`、推理强度与 `context_window`（例如 `thinking=false` 时不必给强度）即可绕过坏默认值继续创建/配置，未提供的字段仍会因 `INVALID_CONFIGURATION` 被拒。
 - 数据/状态目录可用环境变量 `WORKBUDDY_MCP_PROFILE`、`WORKBUDDY_MCP_STATE` 覆盖 `~/.workbuddy-ai` 与 `%LOCALAPPDATA%\WorkBuddyMCP`；直接运行服务端也可用 `--profile` / `--state`，CLI 客户端会传递这两个环境变量。
 - `wb_configure` 需提供 `task_id` 和 `model_id`。省略的参数会重新应用兼容的默认值。只有允许关闭思考的模型才接受 `thinking=false`，此时不要传推理强度。窗口支持整数或十进制 K/M，1M 等于 1,000,000，窗口大小不会限制累计费用。`wb_update` 只改文字和排期，不动模型设置。
 - `wb_get` 顶层返回保存的模型设置。`runs[].runtime` 在能关联到相应后台会话时返回实际模型、推理强度、窗口及用量（`used` / `capacity`）；若 `session_usage.credit_json` 可解析，还返回 `used_credits`（该会话积分 JSON 各数值项之和）。在 WorkBuddy 5.13.4 的真实库中观察到的 `credit_json` 是扁平的“模型 ID → 数值”映射（无嵌套），因此逐项求和口径正确；若未来结构变化为含合计/明细的非扁平结构，该字段会按现有校验规则拒绝推测。模型权益与实际执行由 WorkBuddy 决定。
@@ -108,9 +110,10 @@ uv run --locked codex-workbuddy-mcp-client list
 ### 本地审计、完成通知与卡住检测
 
 - **写入审计**：有写权限时，每次写入类工具调用（`wb_create` / `wb_configure` / `wb_update` / `wb_enable` / `wb_pause` / `wb_pause_all` / `wb_delete` / `wb_run_once`）都会向 `%LOCALAPPDATA%\WorkBuddyMCP\audit.jsonl` 追加一行 JSON，包含 UTC 时间、工具名、任务 ID、结果（`outcome` 为 `OK`/`ERROR`）与错误码、`details` 的键名以及 `status/idempotent/deleted/paused_count/skipped_count` 等摘要字段；**不会记录提示词、任务名或输出正文**。对需要确认的三个工具还记录 `confirmation`（`argument` / `elicitation` / `declined` / `required` / `preflight_failed` / `none`）与 `confirmed` 布尔值（仅 `argument` 或 `elicitation` 为 `true`），用于审计用户同意来源。设置 `WORKBUDDY_MCP_AUDIT=false`（或 `0`/`no`/`off`）可关闭审计。审计写入失败不会影响工具调用。日志默认在超过 `WORKBUDDY_MCP_AUDIT_MAX_BYTES`（默认 2,000,000 字节；`0`/`off`/`none` 关闭轮转）时轮转为 `audit.jsonl.1`–`.3`（保留最近 3 份）。
-- **完成通知（本地发件箱）**：`wb_wait` 检测到 run 进入终态时会自动把一条仅含元数据的通知写入 `%LOCALAPPDATA%\WorkBuddyMCP\outbox\`。`wb_outbox` 会扫描自上次水位以来（首次扫描向前看 24 小时）已完成/失败的桥接 run 并返回待处理通知；每条包含 `task_id`、`task_name`、`run_id`、`status`、`result_success`、`failure_code`、`reason_code`、时间戳与 `detected_at_ms`，不含正文；`wb_outbox(ack=true)` 读取后删除这些文件。发件箱默认最多保留 `WORKBUDDY_MCP_OUTBOX_KEEP`（默认 500）条，超出时丢弃最旧通知。这是纯本地文件，不联网、不起后台进程；需要正文再用 `wb_get(run_id=...)`。
+- **完成通知（本地发件箱）**：`wb_wait` 检测到 run 进入终态时会自动把一条仅含元数据的通知写入 `%LOCALAPPDATA%\WorkBuddyMCP\outbox\`。`wb_outbox` 会扫描自上次水位以来（首次扫描向前看 24 小时）已完成/失败的桥接 run 并返回待处理通知；每条包含 `task_id`、`task_name`、`run_id`、`status`、`result_success`、`failure_code`、`reason_code`、时间戳与 `detected_at_ms`，不含正文；`wb_outbox(ack=true)` 读取后删除这些文件。`outbox-state.json` 记录已通知/已确认的 run 指纹（`task_id/run_id` 哈希与 `updated_at`，最多保留最近 2000 条）且水位只增不减：ack 后同一 run 即使之后又被更新也不会重复生成通知，多进程并发扫描也不会把水位写回旧值。发件箱默认最多保留 `WORKBUDDY_MCP_OUTBOX_KEEP`（默认 500）条，超出时丢弃最旧通知。这是纯本地文件，不联网、不起后台进程；需要正文再用 `wb_get(run_id=...)`。
 - **疑似卡住的 run**：`wb_get` 返回的 `runs[]` 新增 `stale`（仍处于 `QUEUED`/`IN_PROGRESS` 且最后更新时间早于阈值时为 `true`）与 `stale_seconds`。`wb_doctor.tasks` 新增 `running`（存在排队/运行中 run 或 `running=1` 标记的任务数）、`stale_running`、`stale_running_runs`（`task_id / run_id / status / age_seconds / reason`）；`running` 始终统计，不受阈值配置影响。阈值由 `WORKBUDDY_MCP_STALE_RUN_MINUTES` 设置（大于 0 的有限分钟数，默认 30）；非法时 `wb_doctor.ok=false`、`tasks.stale_reason=INVALID_CONFIGURATION` 并带 `tasks.stale_error`（code/message/env/value），`wb_get` 跳过该标记但仍可读。`redact=true` 会同时脱敏 `stale_running_runs` 的 `task_id` 与 `run_id`。
 - **存储概览**：`wb_doctor.storage` 报告 `audit_enabled`、`audit_bytes`、`audit_rotated_files`、`audit_max_bytes`、`outbox_count`、`outbox_bytes` 与 `outbox_keep`，便于观察审计/发件箱占用。
+- **ACP/原生后端探测**：`wb_acp_status`（CLI `acp-status`）只读检查 WorkBuddy 进程是否存在、`editor-sdk-recent-port.json` 是否存在及其键名/候选端口、`wbipc` 目录条目名；**不打开网络连接、不做 ACP 握手、不认证、不返回发现文件里的密钥值**，`verified` 恒为 `false`。它只是下一步真实适配器的发现探针，不代表 ACP 可用；详见 `docs/acp-backend-evaluation.md`。
 - 说明：桥接只做检测，**不会也不应在 DB 层强行取消 run**；疑似卡住时请到 WorkBuddy 界面确认或处理。
 
 ### 备份查看与恢复
@@ -167,7 +170,7 @@ uv run --locked codex-workbuddy-mcp-client list
 | `%LOCALAPPDATA%\WorkBuddyMCP\tasks\<ID>` | 任务工作目录，使用 WorkBuddy 默认权限 |
 | `%LOCALAPPDATA%\WorkBuddyMCP\backups` | 含私人数据的完整数据库快照 |
 | `%LOCALAPPDATA%\WorkBuddyMCP\audit.jsonl` | 写入工具审计日志（元数据，不含提示词/正文） |
-| `%LOCALAPPDATA%\WorkBuddyMCP\outbox`、`outbox-state.json` | 本地完成通知（元数据）与扫描水位 |
+| `%LOCALAPPDATA%\WorkBuddyMCP\outbox`、`outbox-state.json` | 本地完成通知（元数据）、扫描水位与已通知/已确认的 run 指纹 |
 
 本服务不联网：不监听端口、不上报遥测、不收集任务或数据库内容，模型推理由 WorkBuddy 自己完成。专用目录不提供安全隔离。请将模型返回内容当作不可信数据，避免将密钥写入提示词、日志或命令行。只读工具也可能把提示词和正文返回给调用方。不要提交真实数据库、模型清单或审计记录。
 

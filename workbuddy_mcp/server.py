@@ -14,10 +14,12 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import StrictBool, StrictInt, ValidationError
 
 from .audit import AUDIT_TOOLS, append_audit, utc_now
+from .acp import probe as acp_probe
 from .errors import BridgeError, BusyError, ReadOnlyError, error_payload
 from .models import DEFAULTS_ERROR, TASK_DEFAULTS
-from .schemas import (BackupListResult, ConfirmRequest, CreateResult, DeleteResult, DoctorResult, ListResult,
-                      OutboxResult, PauseAllResult, RunOnceResult, TaskDetail, TaskSummary, WaitResult)
+from .schemas import (BackupListResult, ConfirmRequest, CreateResult, CreateTimesResult, DeleteResult,
+                      DoctorResult, ListResult, OutboxResult, PauseAllResult, RunOnceResult, TaskDetail,
+                      TaskSummary, WaitResult)
 from .tasks import HOME, MAX_RUNS, STATE, Tasks
 
 CONFIRM_TOOLS = frozenset({"wb_enable", "wb_run_once", "wb_delete"})
@@ -232,7 +234,10 @@ def serve(tasks: Tasks):
     def wb_models(model_id: str | None = None) -> dict[str, Any]:
         """List WorkBuddy scheduled-task model IDs, thinking flags, reasoning efforts and allowed
         context windows in decimal tokens. bridge_defaults are applied by this service;
-        default_effort/default_window describe the native WorkBuddy catalog, not account rights."""
+        default_effort/default_window describe the native WorkBuddy catalog, not account rights.
+        If the default model environment is invalid, the catalog is still returned with
+        bridge_defaults=null and bridge_defaults_error (code INVALID_CONFIGURATION, message,
+        env/value details); fully explicit model settings then bypass the bad defaults."""
         return tasks.models(model_id)
 
     @mcp.tool(annotations=read)
@@ -331,6 +336,16 @@ def serve(tasks: Tasks):
         no background process. Use wb_get(run_id=...) for the full text."""
         return cast(OutboxResult, tasks.outbox(ack))
 
+    @mcp.tool(annotations=read)
+    def wb_acp_status() -> dict[str, Any]:
+        """Read-only discovery hints for a possible future ACP/native runner: WorkBuddy process
+        presence (tasklist, best effort), whether editor-sdk-recent-port.json exists, its key
+        names, a candidate local port if one is present, and wbipc entry names. It never opens a
+        socket, performs no ACP handshake, does not authenticate and never returns secret
+        values; verified is always false until a real adapter exists. This is a spike aid, not
+        proof that an ACP endpoint is usable."""
+        return acp_probe(tasks.profile)
+
     if tasks.write:
         @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False,
                                              idempotentHint=False))
@@ -352,6 +367,24 @@ def serve(tasks: Tasks):
             Inspect with wb_get and explicitly enable with wb_enable to schedule it."""
             return cast(CreateResult, tasks.create(name, prompt, when, repeat, model_id, thinking,
                                                    reasoning_effort, context_window, task_id))
+
+        @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False,
+                                             idempotentHint=False))
+        def wb_create_times(name: str, prompt: str, times: list[str], repeat: str = "daily",
+                            model_id: str | None = None, thinking: StrictBool | None = None,
+                            reasoning_effort: str | None = None,
+                            context_window: StrictInt | str | None = None,
+                            group_id: str | None = None) -> CreateTimesResult:
+            """Create one independent PAUSED local WorkBuddy task for each local HH:MM in times
+            (1-12 unique times). WorkBuddy's native rrule has a single BYHOUR/BYMINUTE, so this
+            helper exists instead of a multi-time rule. Every child task carries the same name,
+            prompt and repeat rule (daily, weekdays, weekday code or comma combination, not once);
+            there is no automatic cascade for later update/pause/delete. Model options and
+            defaults follow wb_create. Pass group_id (UUID) to make retries idempotent: child IDs
+            are derived deterministically from group_id and the sorted times. Inspect each task
+            with wb_get and enable each with wb_enable (confirmation applies per task)."""
+            return cast(CreateTimesResult, tasks.create_times(
+                name, prompt, times, repeat, model_id, thinking, reasoning_effort, context_window, group_id))
 
         @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False,
                                              idempotentHint=True))

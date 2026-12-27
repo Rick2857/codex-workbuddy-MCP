@@ -12,7 +12,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import get_default_environment, stdio_client
 
 HERE = Path(__file__).resolve().parent.parent
-TOOLS = {"run-once": "wb_run_once", "pause-all": "wb_pause_all"}
+TOOLS = {"run-once": "wb_run_once", "pause-all": "wb_pause_all", "create-times": "wb_create_times",
+         "acp-status": "wb_acp_status"}
 ENV_PASSTHROUGH = ("WORKBUDDY_MCP_PROFILE", "WORKBUDDY_MCP_STATE", "WORKBUDDY_MCP_DEFAULT_MODEL",
                    "WORKBUDDY_MCP_DEFAULT_THINKING", "WORKBUDDY_MCP_DEFAULT_REASONING_EFFORT",
                    "WORKBUDDY_MCP_DEFAULT_CONTEXT_WINDOW", "WORKBUDDY_MCP_DAILY_CREDIT_LIMIT",
@@ -54,19 +55,25 @@ async def run():
     doctor.add_argument("--redact", action="store_true")
     commands.add_parser("backups").add_argument("--check", action="store_true")
     commands.add_parser("outbox").add_argument("--ack", action="store_true")
+    commands.add_parser("acp-status", help="Read-only ACP discovery hints (no connection)")
     commands.add_parser("models").add_argument("--model-id")
     create = commands.add_parser("create", help="Create a PAUSED task")
     for arg in ("name", "prompt", "when"):
         create.add_argument("--" + arg, required=True)
     create.add_argument("--repeat", default="once")
     create.add_argument("--task-id", help="UUID to make an interrupted create safe to retry")
+    times_cmd = commands.add_parser("create-times", help="Create one paused task per local HH:MM")
+    for arg in ("name", "prompt", "times"):
+        times_cmd.add_argument("--" + arg, required=True)
+    times_cmd.add_argument("--repeat", default="daily")
+    times_cmd.add_argument("--group-id", help="UUID that makes retries of this group idempotent")
     configure = commands.add_parser("configure", help="Replace model settings for a paused task")
     configure.add_argument("task_id")
     update = commands.add_parser("update", help="Change a paused task's name, prompt or schedule")
     update.add_argument("task_id")
     for arg in ("name", "prompt", "when", "repeat"):
         update.add_argument("--" + arg)
-    for cmd in (create, configure):
+    for cmd in (create, times_cmd, configure):
         cmd.add_argument("--model-id", required=cmd is configure)
         cmd.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None)
         cmd.add_argument("--reasoning-effort")
@@ -99,10 +106,13 @@ async def run():
     wait.add_argument("--timeout-seconds", type=int, default=60)
     options = vars(parser.parse_args())
     action = options.pop("action")
+    if action == "create-times":
+        options["times"] = [item.strip() for item in options["times"].split(",") if item.strip()]
     confirmed = options.pop("yes", False)
     if confirmed:
         options["confirmed"] = True
-    args = [] if action in ("list", "get", "models", "doctor", "backups", "outbox", "wait") else ["--write"]
+    args = [] if action in ("list", "get", "models", "doctor", "backups", "outbox", "acp-status",
+                            "wait") else ["--write"]
     error = None
     async with connect("-m", "workbuddy_mcp.server", *args) as session:
         try:

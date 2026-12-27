@@ -17,9 +17,10 @@ from workbuddy_mcp.server import serve
 from workbuddy_mcp.tasks import SCHEMA, Tasks, encode_position
 from .fixtures import BridgeCase, TEST_HASHES
 
-READ = {"wb_get", "wb_list", "wb_models", "wb_doctor", "wb_backups", "wb_outbox", "wb_wait"}
-WRITE = {"wb_create", "wb_configure", "wb_update", "wb_enable", "wb_pause", "wb_pause_all", "wb_delete",
-         "wb_run_once"}
+READ = {"wb_get", "wb_list", "wb_models", "wb_doctor", "wb_backups", "wb_outbox", "wb_acp_status",
+        "wb_wait"}
+WRITE = {"wb_create", "wb_create_times", "wb_configure", "wb_update", "wb_enable", "wb_pause",
+         "wb_pause_all", "wb_delete", "wb_run_once"}
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -127,6 +128,10 @@ class StdioTests(BridgeCase):
             outbox = await call(client, "wb_outbox")
             self.assertEqual(outbox["count"], 0)
             self.assertEqual(outbox["entries"], [])
+            acp = await call(client, "wb_acp_status")
+            self.assertFalse(acp["verified"])
+            self.assertFalse(acp["connect_attempted"])
+            self.assertIn("editor-sdk-recent-port.json", acp["discovery_files"])
             self.assertTrue((await call(client, "wb_doctor"))["ok"])
             redacted = await call(client, "wb_doctor", redact=True)
             self.assertTrue(redacted["redacted"])
@@ -198,6 +203,27 @@ class StdioTests(BridgeCase):
 
     def test_elicitation_confirmation(self):
         asyncio.run(self.exercise_elicitation())
+
+    def test_create_times_stdio(self):
+        asyncio.run(self.exercise_create_times())
+
+    async def exercise_create_times(self):
+        args = ["-m", "tests.test_stdio", str(self.root)]
+        if SCHEMA == TEST_HASHES:
+            args.append("--synthetic")
+        async with connect(*args, "--write") as client:
+            result = await call(client, "wb_create_times", name="多时段", prompt="OK",
+                                times=["09:00", "18:00"],
+                                group_id="00000000-0000-4000-8000-0000000000bb")
+            self.assertEqual(result["count"], 2)
+            self.assertEqual([task["status"] for task in result["tasks"]], ["PAUSED", "PAUSED"])
+            again = await call(client, "wb_create_times", name="多时段", prompt="OK",
+                               times=["18:00", "09:00"],
+                               group_id="00000000-0000-4000-8000-0000000000bb")
+            self.assertTrue(again["idempotent"])
+            self.assertEqual([task["id"] for task in again["tasks"]],
+                             [task["id"] for task in result["tasks"]])
+        self.assertEqual(self.tasks.list()["count"], 2)
 
     async def exercise_elicitation(self):
         tid = self.tasks.create("确认测试", "OK", self.when)["id"]
@@ -272,10 +298,13 @@ class StdioTests(BridgeCase):
         with patch.dict(os.environ, {"WORKBUDDY_MCP_DEFAULT_THINKING": "maybe"}):
             async with connect(*args, "--write") as client:
                 result = await client.call_tool("wb_models", {})
-                self.assertTrue(result.isError)
-                self.assertEqual(result.structuredContent["code"], "INVALID_CONFIGURATION")
-                self.assertEqual(result.structuredContent["details"]["env"],
+                self.assertFalse(result.isError)
+                listed = result.structuredContent or {}
+                self.assertIsNone(listed["bridge_defaults"])
+                self.assertEqual(listed["bridge_defaults_error"]["code"], "INVALID_CONFIGURATION")
+                self.assertEqual(listed["bridge_defaults_error"]["details"]["env"],
                                  "WORKBUDDY_MCP_DEFAULT_THINKING")
+                self.assertTrue(listed["models"])
                 report = await call(client, "wb_doctor")
                 self.assertFalse(report["ok"])
                 self.assertFalse(report["models"]["ok"])
@@ -285,6 +314,10 @@ class StdioTests(BridgeCase):
                                                                "when": self.when})
                 self.assertTrue(created.isError)
                 self.assertEqual(created.structuredContent["code"], "INVALID_CONFIGURATION")
+                explicit = await call(client, "wb_create", name="显式", prompt="OK", when=self.when,
+                                      model_id="switchable", thinking=False, context_window=600000)
+                self.assertEqual((explicit["model_id"], explicit["thinking"], explicit["reasoning_effort"],
+                                  explicit["context_window"]), ("switchable", False, None, 600000))
 
 
 if __name__ == "__main__":

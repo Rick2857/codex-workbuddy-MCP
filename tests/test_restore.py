@@ -141,6 +141,22 @@ class RestoreTests(BridgeCase):
         self.assertIn("safety_backup", payload)
         self.assertIn("rolled_back", payload)
 
+    def test_restore_main_success(self):
+        self.tasks.create("已恢复", "OK", self.when)
+        name = self.snapshot_name()
+        out = io.StringIO()
+        with patch.object(restore_script, "workbuddy_processes", return_value=[]), redirect_stdout(out):
+            code = restore_script.main([name, "--profile", str(self.root),
+                                        "--state", str(self.tasks.state), "--yes"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["restored_from"], name)
+        self.assertEqual(self.count(self.tasks.db_path), 0)
+
+    def test_workbuddy_processes_probe_returns_a_list(self):
+        self.assertIsInstance(restore_script.workbuddy_processes(), list)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,7 +25,7 @@ jobs:
           enable-cache: true
       - run: uv sync --locked --python ${{ matrix.python-version }}
       - run: uv run --locked coverage run -m unittest -v
-      - run: uv run --locked coverage report
+      - run: uv run --locked coverage report --fail-under=80
       - run: uv build
 
   lint:

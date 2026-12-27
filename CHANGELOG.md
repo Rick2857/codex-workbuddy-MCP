@@ -8,6 +8,27 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- `wb_create_times` (CLI `create-times`): create one independent PAUSED bridge task per
+  local `HH:MM` (1–12 unique times; same name, prompt and repeat rule; `group_id` UUID
+  derives deterministic child IDs so retries are idempotent; no automatic cascade for
+  update/pause/delete), because WorkBuddy's native rrule accepts a single
+  `BYHOUR`/`BYMINUTE`.
+- `wb_acp_status` (CLI `acp-status`): read-only discovery hints for a future ACP/native
+  runner — WorkBuddy process presence, `editor-sdk-recent-port.json` presence, key names
+  and a numeric candidate port, plus `wbipc` entry names. It opens no socket, does no
+  handshake/authentication and never returns secret values (`verified` is always false).
+- CLI and restore test coverage: `tests/test_cli.py` exercises `models`, `create`,
+  `enable` without/with `--yes`, `run-once --yes`, `pause-all`, `backups --check`,
+  `outbox --ack`, `delete --yes`, `doctor`, `create-times` and `acp-status`;
+  `tests/test_restore.py` adds `main()` success and process-probe tests. CI now runs
+  `coverage report --fail-under=80`.
+- Outbox processed fingerprints: `outbox-state.json` stores hashed `task_id/run_id`
+  fingerprints (newest 2000) and the watermark only advances, so an acknowledged run
+  updated later is not re-notified and concurrent scanners cannot move the watermark
+  backwards.
+- `wb_wait` regression test for interrupted terminal runs (`interrupted=true`,
+  `resultState=failed`, `result_success=0`), matching real 5.13.4 data where
+  `result_success` is non-null for all observed terminal runs.
 - Confirmation preflight: `wb_enable`, `wb_run_once` and `wb_delete` first run read-only
   checks (task existence/ownership, running work, state/model/budget), return the
   existing error without prompting when they fail, and skip the prompt for an already
@@ -62,6 +83,11 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- Invalid default model env handling: `wb_models` now still returns the model catalog
+  with `bridge_defaults=null` and `bridge_defaults_error` instead of failing as a whole;
+  `resolve()` only consults defaults for fields the caller omitted, so a fully explicit
+  `model_id`/`thinking`/reasoning effort/`context_window` configuration can proceed
+  while default-dependent calls still return structured `INVALID_CONFIGURATION`.
 - Invalid `WORKBUDDY_MCP_DEFAULT_*` values no longer raise `RuntimeError` at import and
   crash server startup: the process starts, `wb_doctor.models` reports
   `reason=INVALID_CONFIGURATION` plus `defaults_error` (variable name and raw value), and

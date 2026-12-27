@@ -24,7 +24,7 @@
 uv sync --locked --python 3.10
 uv pip check
 uv run --locked coverage run -m unittest -v
-uv run --locked coverage report
+uv run --locked coverage report --fail-under=80
 uv run --locked ruff check .
 uv run --locked mypy
 uv build
@@ -36,11 +36,13 @@ uv build
 
 本轮（0.2.2）新增测试覆盖：`WORKBUDDY_MCP_DAILY_CREDIT_LIMIT` 本地日界积分统计、预算超限时 `wb_doctor.budget` 与 `wb_enable`/`wb_run_once` 拒绝、无效预算配置、`wb_doctor(redact=true)` 脱敏、`WORKBUDDY_MCP_BACKUP_MAX_AGE_DAYS` 清理及校验、`wb_wait` 的 `cancel_event`/`after_created_at_ms`、stdio 资源任务分页与异步 `wb_wait` 调用。`wb_list`/doctor 只读取摘要列而不读取 prompt 文本。
 
-本轮改进新增测试覆盖：非法 `WORKBUDDY_MCP_DEFAULT_*` 在子进程中启动不崩溃、`wb_doctor.models.defaults_error`、`wb_models` 与创建调用返回结构化 `INVALID_CONFIGURATION`；`wb_pause_all` 仅暂停归属 ACTIVE 任务并跳过运行中任务；多星期组合（如 `MO,WE,FR`）规范化、启用与幂等创建；`audit.jsonl` 记录写工具与错误码且不含提示词正文；`wb_backups(check=true)` 校验快照；`scripts/restore.py` 的确认、运行中进程、损坏快照、账号匹配、恢复前安全快照与恢复正常路径；卡住 run 的 doctor/get 标记、阈值与脱敏；`wb_wait` 写入发件箱、`wb_outbox` 去重/水位/确认；MCP elicitation 的接受/拒绝路径以及无 elicitation 客户端返回 `CONFIRMATION_REQUIRED`。stdio 测试断言工具集合更新为 15 个。
+本轮改进新增测试覆盖：非法 `WORKBUDDY_MCP_DEFAULT_*` 在子进程中启动不崩溃、`wb_doctor.models.defaults_error`、`wb_models` 与创建调用返回结构化 `INVALID_CONFIGURATION`；`wb_pause_all` 仅暂停归属 ACTIVE 任务并跳过运行中任务；多星期组合（如 `MO,WE,FR`）规范化、启用与幂等创建；`audit.jsonl` 记录写工具与错误码且不含提示词正文；`wb_backups(check=true)` 校验快照；`scripts/restore.py` 的确认、运行中进程、损坏快照、账号匹配、恢复前安全快照与恢复正常路径；卡住 run 的 doctor/get 标记、阈值与脱敏；`wb_wait` 写入发件箱、`wb_outbox` 去重/水位/确认；MCP elicitation 的接受/拒绝路径以及无 elicitation 客户端返回 `CONFIRMATION_REQUIRED`。stdio 测试断言工具集合在最初改动时更新为 15 个，P2 后为 17 个。
 
 2026-12-27 对一台已登录 WorkBuddy 5.13.4 的本机真实数据库做了只读结构核对（不读取提示词/输出正文）：`automation_runs` 观察到的状态为 `ACCEPTED` 且 `result_success` 非空；`automation_runtime_state` 全部 `running=0`；`credit_json` 的 87 条非空样本均为扁平的“模型 ID → int/float”映射，无嵌套；数据库为 WAL 模式。另外在 5.13.4 安装包的 `edge-sync` 代码中核对到 `parseRRule` 用 `parseClampedInt(map.get("BYHOUR"), 0, 23, 0)` 解析单个 `BYHOUR`、`parseByDay` 解析多个 `BYDAY`，因此多星期组合与原生兼容，而一天多次需要拆成多个任务。上述真实数据仅用于核对结构，未写入真实库。
 
 2026-12-27 P1 复审修复新增测试覆盖：确认前只读预检（不存在/状态不符/预算超限/已 ACTIVE no-op，`prompt_excerpt` 单行截断）；确认文案包含任务名/模型/提示词摘要；审计记录 `confirmation` 来源（`argument`/`elicitation`/`declined`/`required`/`preflight_failed`）与 `confirmed`；`audit.jsonl` 按 `WORKBUDDY_MCP_AUDIT_MAX_BYTES` 轮转并保留最近 3 份；`WORKBUDDY_MCP_OUTBOX_KEEP` 保留最新通知；`wb_doctor.storage` 统计；`restore.py` 的安全快照失败不改动当前库、写回后失败自动回滚到安全快照、`main()` 输出 `phase`/`rolled_back` 等字段；`WORKBUDDY_MCP_STALE_RUN_MINUTES` 非法时 `tasks.running` 仍正确计数并输出 `stale_error`。这轮共 85 个测试通过。
+
+2026-12-27 P2 复审改进新增测试覆盖：发件箱已处理指纹去重（ack 后同一 run 晚更新不重发）、水位只增不减；非法默认模型配置时 `wb_models` 仍返回模型清单与 `bridge_defaults_error`、全显式模型参数可绕过坏默认值（stdio 与单元测试）；中断终态（`interrupted=true`、`resultState=failed`、`result_success=0`）被 `wb_wait` 判为 finished（真实 5.13.4 库 111 行中 `result_success` 全非空、其中 6 行 `interrupted=true`）；`wb_create_times` 按时间创建独立暂停任务、排序规范化、`group_id` 幂等重试、非法时间/重复时间/once 拒绝（含 stdio）；新增 `tests/test_cli.py` 覆盖 CLI 全流程与 `--yes` 确认失败路径、`create-times`、`backups --check`、`outbox --ack`、`pause-all`、`acp-status`；`tests/test_restore.py` 增加 `main()` 成功与进程探测测试；`wb_acp_status`/`acp.probe` 只返回键名/候选端口、不包含发现文件中的 token 值；CI 覆盖率门槛 `--fail-under=80`。这轮共 93 个测试通过。
 
 若需验证原版表结构，可把当前终端的 `WB_TEST_SCHEMA_DB` 指向已完成的、静态的 5.12.5 或 5.13.4 数据库备份，再运行同一组测试。测试以只读方式打开备份，保留生产哈希校验，只复制三张任务表的定义。不要指定运行中的数据库。测试后移除该环境变量。若表结构不匹配，先看 `wb_doctor` 或 `schema_diff.py` 给出的原因再调查。
 

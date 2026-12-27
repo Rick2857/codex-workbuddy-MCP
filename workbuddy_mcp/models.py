@@ -194,25 +194,34 @@ TASK_DEFAULTS, DEFAULTS_ERROR = _load_defaults()
 
 
 def resolve(profile, model_id=None, thinking=None, reasoning_effort=None, context_window=None):
-    defaults = current_defaults()
+    cached: dict[str, Any] | None = None
+
+    def defaults() -> dict[str, Any]:
+        nonlocal cached
+        if cached is None:
+            cached = current_defaults()
+        return cached
+
     if model_id is None:
-        model_id = defaults["model_id"]
+        model_id = defaults()["model_id"]
     models = catalog(profile)
     key = re.sub(r"\s+", "-", model_id.strip().lower())
     if key not in models:
         raise BridgeError("INVALID_MODEL", "未知或不可用于定时任务的模型，请先用 wb_models 查询 model_id",
                           {"model_id": key, "available": sorted(models)})
     model = models[key]
-    # Fail if the preferred model loses a preset. A different model inherits only
-    # compatible defaults. Explicit overrides are always validated as supplied.
-    preferred = key == defaults["model_id"]
-    if thinking is None and (preferred or model["supports_thinking"]):
-        thinking = defaults["thinking"]
-    if reasoning_effort is None and thinking and (
-            preferred or defaults["reasoning_effort"] in model["reasoning_efforts"]):
-        reasoning_effort = defaults["reasoning_effort"]
-    if context_window is None and (preferred or defaults["context_window"] in model["context_windows"]):
-        context_window = defaults["context_window"]
+    # Defaults are consulted only for fields the caller did not supply, so a fully
+    # explicit model configuration can proceed even when the default env is invalid.
+    if thinking is None and model["supports_thinking"]:
+        thinking = defaults()["thinking"]
+    if reasoning_effort is None and thinking:
+        bridge = defaults()
+        if key == bridge["model_id"] or bridge["reasoning_effort"] in model["reasoning_efforts"]:
+            reasoning_effort = bridge["reasoning_effort"]
+    if context_window is None:
+        bridge = defaults()
+        if key == bridge["model_id"] or bridge["context_window"] in model["context_windows"]:
+            context_window = bridge["context_window"]
     return validate(model, thinking, reasoning_effort, context_window)
 
 

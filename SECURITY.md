@@ -37,7 +37,9 @@ What this project assumes and what it will not protect against:
   default 2 MB, three rotated copies), and the `outbox/` directory plus
   `outbox-state.json` (completion metadata only: task ID/name, run ID, status,
   success/failure codes and timestamps; newest `WORKBUDDY_MCP_OUTBOX_KEEP` entries,
-  default 500). Audit can be disabled with `WORKBUDDY_MCP_AUDIT=false`.
+  default 500; `outbox-state.json` also keeps hashed `task_id/run_id` fingerprints with
+  last-updated timestamps, newest 2000, to avoid duplicate notifications). Audit can be
+  disabled with `WORKBUDDY_MCP_AUDIT=false`.
   `scripts/restore.py` validates a snapshot and saves a `before-restore-*.db` safety
   snapshot before overwriting the live database; on a restore/verification failure it
   automatically writes that safety snapshot back, and refuses while WorkBuddy appears
@@ -56,7 +58,9 @@ What this project assumes and what it will not protect against:
   or auto-approves elicitation bypasses this safeguard and must be trusted.
 - **No network.** The server speaks stdio only. It opens no port, sends no telemetry
   and uses no credentials. The CLI spawns a local child process with a standard
-  environment.
+  environment. `wb_acp_status` only reads local discovery-file metadata and the process
+  list: it opens no socket, performs no ACP handshake and never returns secret values
+  found in discovery files (only key names and a numeric candidate port).
 - **Explicit write mode.** Only read tools are registered unless `--write` is passed.
   A checked snapshot is taken before the first write of a batch and refreshed after each
   successful commit. Read-only mode writes no WorkBuddy database rows; local state files
@@ -81,3 +85,5 @@ MCP client. Report those to the respective vendor.
   sandboxed. Do not share snapshots, `audit.jsonl` or outbox files as if they were
   redacted reports; use `wb_doctor(redact=true)` before sharing diagnostics.
 - Do not put credentials in prompts, logs or command lines.
+- Discovery files under the WorkBuddy profile may contain credentials; only share
+  `wb_acp_status` output, which reports key names and candidate ports but not values.

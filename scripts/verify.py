@@ -45,7 +45,9 @@ async def verify(tasks, args, live):
 
     async with connect(*args) as client:
         tools = sorted(t.name for t in (await client.list_tools()).tools)
-        require(tools == ["wb_backups", "wb_configure", "wb_create", "wb_delete", "wb_doctor", "wb_enable",
+        require(tools == ["wb_acp_status", "wb_backups", "wb_configure", "wb_create", "wb_create_times",
+                          "wb_delete",
+                          "wb_doctor", "wb_enable",
                           "wb_get", "wb_list", "wb_models", "wb_outbox", "wb_pause", "wb_pause_all",
                           "wb_run_once", "wb_update", "wb_wait"], "tools/list")
         initial = await call(client, "wb_list")
@@ -129,9 +131,9 @@ async def verify(tasks, args, live):
 async def main(live):
     tasks = Tasks()
     async with connect("server.py") as client:
-        require({t.name for t in (await client.list_tools()).tools} == {"wb_backups", "wb_doctor", "wb_get",
-                                                                        "wb_list", "wb_models", "wb_outbox",
-                                                                        "wb_wait"},
+        require({t.name for t in (await client.list_tools()).tools} == {"wb_acp_status", "wb_backups",
+                                                                        "wb_doctor", "wb_get", "wb_list",
+                                                                        "wb_models", "wb_outbox", "wb_wait"},
                 "readonly tools")
         require(not (await call(client, "wb_list"))["writable"], "readonly server")
     if live:

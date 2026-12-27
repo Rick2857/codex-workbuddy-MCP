@@ -73,6 +73,13 @@ class CreateResult(TaskSummary):
     idempotent: bool = False
 
 
+class CreateTimesResult(_Model):
+    group_id: str
+    tasks: list[CreateResult] = Field(default_factory=list)
+    count: int = 0
+    idempotent: bool = False
+
+
 class RunOnceResult(TaskSummary):
     baseline_run_id: str | None = None
     previous_next_run_at: str | None = None
@@ -284,6 +291,7 @@ class DoctorResult(_Model):
 
 __all__ = [
     "AccountCheck", "BackupCheck", "BackupInfo", "BackupListResult", "BudgetCheck", "CreateResult",
+    "CreateTimesResult",
     "DatabaseCheck", "DeleteResult", "DoctorResult", "DriftedTask", "OutboxEntry", "OutboxResult",
     "ListResult", "ModelCheck", "PauseAllResult", "ProfileCheck", "RunInfo", "RunOnceResult", "RuntimeInfo",
     "SchemaCheck", "SkippedTask", "StaleRun", "StorageCheck", "TableCheck", "TaskCounts", "TaskDetail",

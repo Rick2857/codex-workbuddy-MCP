@@ -17,7 +17,8 @@ from unittest.mock import patch
 from workbuddy_mcp.errors import BridgeError, BusyError, ReadOnlyError, error_payload
 from workbuddy_mcp.audit import append_audit, audit_path
 from workbuddy_mcp.models import task_defaults_from_env
-from workbuddy_mcp.outbox import list_entries as outbox_entries, write_entry as write_outbox_entry
+from workbuddy_mcp.outbox import (list_entries as outbox_entries, read_marker, write_entry as write_outbox_entry,
+                                 write_marker)
 from workbuddy_mcp.tasks import (VERSION, Tasks, check_schema, is_busy_error, prompt_excerpt, prune_backups,
                                  schedule)
 from .fixtures import BridgeCase, TABLES, model_fixture
@@ -120,6 +121,27 @@ class BridgeTests(BridgeCase):
         self.assertFalse(first.get("idempotent", False))
         self.assertTrue(again["idempotent"])
         self.assertEqual(again["rrule"], "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYHOUR=9;BYMINUTE=0")
+
+    def test_create_times_makes_one_independent_paused_task_per_time(self):
+        group = "00000000-0000-4000-8000-0000000000aa"
+        first = self.tasks.create_times("双时段", "OK", ["18:00", "09:00"], repeat="MO,WE,FR", group_id=group)
+        self.assertEqual(first["group_id"], group)
+        self.assertEqual(first["count"], 2)
+        self.assertEqual([task["rrule"] for task in first["tasks"]],
+                         ["FREQ=WEEKLY;BYDAY=MO,WE,FR;BYHOUR=9;BYMINUTE=0",
+                          "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYHOUR=18;BYMINUTE=0"])
+        ids = [task["id"] for task in first["tasks"]]
+        self.assertEqual(len(set(ids)), 2)
+        self.assertTrue(all(task["status"] == "PAUSED" for task in first["tasks"]))
+        again = self.tasks.create_times("双时段", "OK", ["09:00", "18:00"], repeat="MO,WE,FR", group_id=group)
+        self.assertTrue(again["idempotent"])
+        self.assertEqual([task["id"] for task in again["tasks"]], ids)
+        self.assertTrue(all(task.get("idempotent", False) for task in again["tasks"]))
+        for bad_times, bad_repeat in (([], "daily"), (["09:00", "09:00"], "daily"), (["25:00"], "daily"),
+                                      (["09:00"], "once"), (["09:00"], "bad")):
+            with self.subTest(times=bad_times, repeat=bad_repeat), self.assertRaises(BridgeError) as caught:
+                self.tasks.create_times("坏", "OK", bad_times, repeat=bad_repeat, group_id=group)
+            self.assertIn(caught.exception.code, ("INVALID_ARGUMENT", "INVALID_SCHEDULE"))
 
     def test_malformed_schedule_time_is_structured(self):
         for when in ("not-a-date", "2026-13-40T99:99:99Z", "", "09:00"):
@@ -901,6 +923,24 @@ class BridgeTests(BridgeCase):
                 self.tasks.wait(tid, timeout_seconds=timeout)
             self.assertEqual(bad.exception.code, "INVALID_ARGUMENT")
 
+    def test_wait_treats_interrupted_terminal_run_as_finished(self):
+        tid = self.tasks.create("中断", "OK", self.when)["id"]
+        self.tasks.change(tid, "enable")
+        now = int(time.time() * 1000)
+        metadata = json.dumps({"interrupted": True, "sessionOutcome": "non_empty",
+                               "resultState": "failed", "runKind": "scheduled"})
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,result_success,failure_code,reason_code,runs_json,
+             metadata_json,created_at,updated_at)
+            VALUES('interrupted-run',?,'ACCEPTED',0,'INTERRUPTED',NULL,'[]',?,?,?)""",
+                        (tid, metadata, now, now))
+        waited = self.tasks.wait(tid, timeout_seconds=5, after_created_at_ms=now - 10)
+        self.assertTrue(waited["finished"])
+        self.assertFalse(waited["timed_out"])
+        self.assertEqual(waited["run"]["run_id"], "interrupted-run")
+        self.assertEqual(waited["run"]["result_success"], 0)
+        self.assertEqual(waited["run"]["failure_code"], "INTERRUPTED")
+
     def test_wait_trigger_time_and_cancel_event(self):
         tid = self.tasks.create("等待因果", "OK", self.when)["id"]
         self.tasks.change(tid, "enable")
@@ -1092,15 +1132,24 @@ class BridgeTests(BridgeCase):
             self.assertEqual(report["models"]["defaults_error"]["code"], "INVALID_CONFIGURATION")
             self.assertEqual(report["models"]["defaults_error"]["details"]["env"],
                              "WORKBUDDY_MCP_DEFAULT_THINKING")
-            with self.assertRaises(BridgeError) as caught:
-                self.tasks.models()
-            self.assertEqual(caught.exception.code, "INVALID_CONFIGURATION")
+            listed = self.tasks.models()
+            self.assertIsNone(listed["bridge_defaults"])
+            self.assertEqual(listed["bridge_defaults_error"]["code"], "INVALID_CONFIGURATION")
+            self.assertTrue(listed["models"])
+            picked = self.tasks.models("deepseek-v4.1-flash")
+            self.assertEqual(picked["model_id"], "deepseek-v4.1-flash")
+            self.assertEqual(picked["bridge_defaults_error"]["details"]["env"],
+                             "WORKBUDDY_MCP_DEFAULT_THINKING")
             with self.assertRaises(BridgeError) as caught:
                 self.tasks.create("坏配置", "OK", self.when)
             self.assertEqual(caught.exception.code, "INVALID_CONFIGURATION")
             with self.assertRaises(BridgeError) as caught:
                 self.tasks.create("坏配置", "OK", self.when, model_id="deepseek-v4.1-flash")
             self.assertEqual(caught.exception.code, "INVALID_CONFIGURATION")
+            explicit = self.tasks.create("显式模型", "OK", self.when, model_id="switchable",
+                                         thinking=False, context_window=600000)
+            self.assertEqual((explicit["model_id"], explicit["thinking"], explicit["reasoning_effort"],
+                              explicit["context_window"]), ("switchable", False, None, 600000))
         env = dict(os.environ, WORKBUDDY_MCP_DEFAULT_THINKING="maybe")
         code = "import workbuddy_mcp.server, workbuddy_mcp.tasks; print('started')"
         result = subprocess.run([sys.executable, "-c", code], cwd=str(Path(__file__).resolve().parent.parent),
@@ -1259,6 +1308,16 @@ class BridgeTests(BridgeCase):
         self.assertEqual((acked["count"], acked["acked"]), (0, 1))
         self.assertEqual(self.tasks.outbox()["count"], 0)
         time.sleep(0.01)
+        later_update = int(time.time() * 1000) + 2
+        self.db.execute("UPDATE automation_runs SET updated_at=? WHERE thread_id='note-run'", (later_update,))
+        time.sleep(0.01)
+        self.assertEqual(self.tasks.outbox()["count"], 0)
+        current = read_marker(self.tasks.state)
+        self.assertIsNotNone(current)
+        assert current is not None
+        write_marker(self.tasks.state, current - 1000)
+        self.assertEqual(read_marker(self.tasks.state), current)
+        time.sleep(0.01)
         later = int(time.time() * 1000) + 5
         self.db.execute("""INSERT INTO automation_runs
             (thread_id,automation_id,status,result_success,created_at,updated_at)
@@ -1303,6 +1362,23 @@ class BridgeTests(BridgeCase):
         self.assertEqual([entry["run_id"] for entry in entries], ["r2", "r3"])
         with patch.dict(os.environ, {"WORKBUDDY_MCP_OUTBOX_KEEP": "bad"}):
             self.assertEqual(self.tasks.doctor()["storage"]["outbox_keep"], 500)
+
+    def test_acp_probe_never_returns_secret_values(self):
+        from workbuddy_mcp.acp import probe
+        (self.root / "editor-sdk-recent-port.json").write_text(
+            json.dumps({"port": 45678, "token": "topsecret"}), encoding="utf-8")
+        (self.root / "wbipc").mkdir()
+        (self.root / "wbipc" / "pipe-1").write_text("", encoding="utf-8")
+        with patch("workbuddy_mcp.acp.workbuddy_processes", return_value=["WorkBuddy.exe"]):
+            report = probe(self.root)
+        self.assertFalse(report["verified"])
+        self.assertFalse(report["connect_attempted"])
+        self.assertTrue(report["workbuddy_running"])
+        self.assertEqual(report["candidate_ports"], [45678])
+        self.assertEqual(report["discovery_files"]["editor-sdk-recent-port.json"]["candidate_port"], 45678)
+        self.assertEqual(report["ipc_entries"], 1)
+        self.assertEqual(report["ipc_names"], ["pipe-1"])
+        self.assertNotIn("topsecret", json.dumps(report, ensure_ascii=False))
 
     def test_backup_max_age_env_and_validation(self):
         directory = self.tasks.state / "backups"
