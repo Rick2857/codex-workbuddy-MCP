@@ -204,6 +204,43 @@ class StdioTests(BridgeCase):
     def test_elicitation_confirmation(self):
         asyncio.run(self.exercise_elicitation())
 
+    def test_elicitation_detects_change_during_prompt(self):
+        asyncio.run(self.exercise_elicitation_race())
+
+    async def exercise_elicitation_race(self):
+        tid = self.tasks.create("确认漂移", "原始提示", self.when)["id"]
+        prompts = []
+        mutated = {"done": False}
+
+        async def callback(context, params):
+            prompts.append(params.message)
+            if not mutated["done"]:
+                mutated["done"] = True
+                self.db.execute("UPDATE automations SET prompt='确认期间被替换' WHERE id=?", (tid,))
+            return types.ElicitResult(action="accept", content={"confirm": True})
+
+        args = ["-m", "tests.test_stdio", str(self.root)]
+        if SCHEMA == TEST_HASHES:
+            args.append("--synthetic")
+        env = {**get_default_environment(), "LOCALAPPDATA": os.environ["LOCALAPPDATA"]}
+        env.update({name: os.environ[name] for name in ENV_PASSTHROUGH if name in os.environ})
+        params = StdioServerParameters(command=sys.executable,
+                                       args=["-E", "-s", "-X", "utf8", *args, "--write"],
+                                       cwd=str(ROOT), env=env)
+        async with stdio_client(params) as (source, sink):
+            async with ClientSession(source, sink, elicitation_callback=callback) as client:
+                await client.initialize()
+                result = await client.call_tool("wb_enable", {"task_id": tid})
+                self.assertTrue(result.isError)
+                data = result.structuredContent or {}
+                self.assertEqual(data["code"], "TASK_CHANGED")
+                self.assertEqual(data["details"]["task_id"], tid)
+                self.assertIn("expected_fingerprint", data["details"])
+                self.assertEqual(len(prompts), 1)
+                self.assertIn(tid, prompts[0])
+                self.assertEqual(self.tasks.get(tid)["status"], "PAUSED")
+                self.assertEqual(self.tasks.get(tid)["prompt"], "确认期间被替换")
+
     def test_create_times_stdio(self):
         asyncio.run(self.exercise_create_times())
 

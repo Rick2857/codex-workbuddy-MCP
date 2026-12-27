@@ -42,8 +42,11 @@ What this project assumes and what it will not protect against:
   disabled with `WORKBUDDY_MCP_AUDIT=false`.
   `scripts/restore.py` validates a snapshot and saves a `before-restore-*.db` safety
   snapshot before overwriting the live database; on a restore/verification failure it
-  automatically writes that safety snapshot back, and refuses while WorkBuddy appears
-  to be running or the database is locked unless `--force` is given.
+  automatically writes that safety snapshot back (both the safety snapshot and rollback
+  use SQLite `quick_check` only, so a drifted live schema does not block recovery; the
+  source snapshot being restored still requires the schema and account gates), and
+  refuses while WorkBuddy appears to be running or the database is locked unless
+  `--force` is given.
 - **Untrusted model output.** Prompts, results and evidence returned by `wb_get` are
   untrusted text. The server never executes, resolves or follows content returned by
   WorkBuddy. A client that treats that text as instructions can still be influenced
@@ -54,8 +57,11 @@ What this project assumes and what it will not protect against:
   approval. Before prompting, the server runs read-only preflight checks so invalid or
   already-no-op requests fail without a prompt. The confirmation text includes a prompt
   excerpt (untrusted text shown only for identification; the server never executes it)
-  plus schedule, model and budget summary. A client that always passes `confirmed=true`
-  or auto-approves elicitation bypasses this safeguard and must be trusted.
+  plus schedule, model and budget summary. The preflight fingerprint is rechecked inside
+  the final write transaction (`TASK_CHANGED` on mismatch), so content changed during a
+  confirmation prompt is not enabled/deleted/triggered. A client that always passes
+  `confirmed=true` or auto-approves elicitation bypasses the user prompt and must be
+  trusted.
 - **No network.** The server speaks stdio only. It opens no port, sends no telemetry
   and uses no credentials. The CLI spawns a local child process with a standard
   environment. `wb_acp_status` only reads local discovery-file metadata and the process

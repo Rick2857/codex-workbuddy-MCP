@@ -44,6 +44,8 @@ uv build
 
 2026-12-27 P2 复审改进新增测试覆盖：发件箱已处理指纹去重（ack 后同一 run 晚更新不重发）、水位只增不减；非法默认模型配置时 `wb_models` 仍返回模型清单与 `bridge_defaults_error`、全显式模型参数可绕过坏默认值（stdio 与单元测试）；中断终态（`interrupted=true`、`resultState=failed`、`result_success=0`）被 `wb_wait` 判为 finished（真实 5.13.4 库 111 行中 `result_success` 全非空、其中 6 行 `interrupted=true`）；`wb_create_times` 按时间创建独立暂停任务、排序规范化、`group_id` 幂等重试、非法时间/重复时间/once 拒绝（含 stdio）；新增 `tests/test_cli.py` 覆盖 CLI 全流程与 `--yes` 确认失败路径、`create-times`、`backups --check`、`outbox --ack`、`pause-all`、`acp-status`；`tests/test_restore.py` 增加 `main()` 成功与进程探测测试；`wb_acp_status`/`acp.probe` 只返回键名/候选端口、不包含发现文件中的 token 值；CI 覆盖率门槛 `--fail-under=80`。这轮共 93 个测试通过。
 
+2026-12-27 第三轮 P1 修复新增测试覆盖：确认指纹漂移（单元：enable/run_once/delete 在预检后修改字段均返回 `TASK_CHANGED`；stdio：elicitation 回调期间修改 prompt 后启用被拒，任务保持 PAUSED/内容已变为被替换值）；`restore.py` 在当前 live schema 不兼容时仍能拍安全快照并恢复兼容源快照、回滚到不兼容安全快照仅走 quick_check、不兼容的源快照仍被 validate 阶段拒绝；发件箱跨页扫描（测试把 `OUTBOX_PAGE_SIZE` 缩为 50、造 55 条候选）全部通知无遗漏、`record_entries` 批量落盘加速、通知写入失败时水位不推进且下次扫描重试。这轮共 100 个测试通过。
+
 若需验证原版表结构，可把当前终端的 `WB_TEST_SCHEMA_DB` 指向已完成的、静态的 5.12.5 或 5.13.4 数据库备份，再运行同一组测试。测试以只读方式打开备份，保留生产哈希校验，只复制三张任务表的定义。不要指定运行中的数据库。测试后移除该环境变量。若表结构不匹配，先看 `wb_doctor` 或 `schema_diff.py` 给出的原因再调查。
 
 ## 可选的本机验证

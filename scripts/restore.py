@@ -73,7 +73,7 @@ def _probe_not_locked(db_path: Path) -> None:
         raise RuntimeError("当前数据库正被占用或无法写入，请完全退出 WorkBuddy 后再恢复") from error
 
 
-def _apply_snapshot(source: Path, db_path: Path) -> None:
+def _apply_snapshot(source: Path, db_path: Path, *, validate_schema: bool = True) -> None:
     """Write one validated snapshot into the live database and verify the result."""
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=3,
                                  isolation_level=None)) as src:
@@ -82,7 +82,8 @@ def _apply_snapshot(source: Path, db_path: Path) -> None:
             src.backup(dst)
             if dst.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise RuntimeError("写入后的数据库未通过 quick_check")
-            check_schema(dst)
+            if validate_schema:
+                check_schema(dst)
 
 
 def restore(backup, profile=HOME, state=STATE, *, yes=False, force=False):
@@ -116,7 +117,7 @@ def restore(backup, profile=HOME, state=STATE, *, yes=False, force=False):
     try:
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=3,
                                      isolation_level=None)) as live:
-            snapshot(live, target)
+            snapshot(live, target, validate_schema=False)
     except (sqlite3.Error, BridgeError, OSError) as error:
         raise RestoreError(f"无法创建恢复前安全快照，已停止恢复（当前数据库未改动）：{error}",
                            phase="safety_snapshot") from error
@@ -126,7 +127,7 @@ def restore(backup, profile=HOME, state=STATE, *, yes=False, force=False):
         rolled_back = False
         rollback_error = None
         try:
-            _apply_snapshot(target, db_path)
+            _apply_snapshot(target, db_path, validate_schema=False)
             rolled_back = True
         except (sqlite3.Error, BridgeError, RuntimeError) as rollback:
             rollback_error = str(rollback)

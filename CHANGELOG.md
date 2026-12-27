@@ -8,6 +8,21 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- Confirmation fingerprint binding: `preflight()` returns a task content fingerprint
+  (SHA-256 over id/name/prompt/status/schedule/cwd/permission/push/model fields);
+  `wb_enable`, `wb_run_once` and `wb_delete` pass it into the final write transaction,
+  which recomputes and compares it. If the task content changed during confirmation the
+  call fails with the new non-retryable `TASK_CHANGED` error (`details`: `task_id`,
+  `expected_fingerprint`, `actual_fingerprint`) and no change is applied.
+- `snapshot(db, destination, validate_schema=True)` optional gate: restore safety
+  snapshots and rollback writes now use `validate_schema=False` (SQLite `quick_check`
+  only) so a drifted/incompatible live schema does not block disaster recovery; the
+  source snapshot being restored still requires full schema + account validation.
+- Outbox scanning now pages through every matching terminal run using an
+  `(updated_at, run_id)` cursor and advances the watermark only when all pages were
+  handled without notification-write failure (previously `LIMIT 500` could silently
+  drop runs beyond the first page). Notification batches write files and persist
+  fingerprints once per page instead of once per run.
 - `wb_create_times` (CLI `create-times`): create one independent PAUSED bridge task per
   local `HH:MM` (1–12 unique times; same name, prompt and repeat rule; `group_id` UUID
   derives deterministic child IDs so retries are idempotent; no automatic cascade for
@@ -106,6 +121,13 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- Confirmation TOCTOU: task fields shown in the prompt can no longer be replaced
+  between preflight and the actual enable/run-once/delete write (returns `TASK_CHANGED`).
+- `restore.py` can now recover a compatible snapshot even when the current live schema is
+  incompatible, and can roll back to an incompatible safety snapshot using `quick_check`
+  only; an incompatible source snapshot is still refused at validation.
+- Outbox scans no longer lose completion notifications when more than 500 runs match in
+  one window, and a failed notification write leaves the watermark unchanged for retry.
 - `wb_doctor.tasks.running` is now counted unconditionally, so an invalid
   `WORKBUDDY_MCP_STALE_RUN_MINUTES` no longer reports zero running tasks; `tasks`
   also carries `stale_error` (code, message and env/value details) alongside

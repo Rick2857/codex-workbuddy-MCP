@@ -81,36 +81,56 @@ def mark_processed(state, ident: str, updated_at) -> None:
     _write_state(state, data)
 
 
+def record_entries(state, entries: list[dict]) -> int:
+    """Write a batch of notifications atomically per file and persist fingerprints once.
+
+    Returns the number of newly created notification files. An OSError mid-batch propagates;
+    files already written stay in place and are recognised on the next scan because existing
+    files are marked processed without being recreated.
+    """
+    directory = outbox_dir(state)
+    directory.mkdir(parents=True, exist_ok=True)
+    data = read_state(state)
+    created = 0
+    changed = False
+    for entry in entries:
+        ident = _ident(entry["task_id"], entry["run_id"])
+        if ident in data["processed"]:
+            continue
+        path = directory / f"{ident}.json"
+        if not path.exists():
+            record = {"id": ident, **entry}
+            tmp = directory / f".{ident}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                tmp.write_text(json.dumps(record, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+                tmp.replace(path)
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            created += 1
+        data["processed"][ident] = int(entry.get("updated_at") or 0)
+        changed = True
+    if changed:
+        if len(data["processed"]) > PROCESSED_KEEP:
+            ordered = sorted(data["processed"].items(), key=lambda item: (item[1], item[0]), reverse=True)
+            data["processed"] = dict(ordered[:PROCESSED_KEEP])
+        _write_state(state, data)
+    try:
+        prune_entries(state)
+    except OSError:
+        pass
+    return created
+
+
 def write_entry(state, entry: dict) -> bool:
     """Atomically add one notification unless that run was already notified/acknowledged.
 
     Processed fingerprints are persisted in outbox-state.json, so acknowledging (deleting)
     a notification does not let a later update of the same run recreate it.
     """
-    directory = outbox_dir(state)
-    directory.mkdir(parents=True, exist_ok=True)
-    ident = _ident(entry["task_id"], entry["run_id"])
-    if ident in read_state(state)["processed"]:
-        return False
-    path = directory / f"{ident}.json"
-    created = not path.exists()
-    if created:
-        record = {"id": ident, **entry}
-        tmp = directory / f".{ident}.{uuid.uuid4().hex[:8]}.tmp"
-        try:
-            tmp.write_text(json.dumps(record, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-            tmp.replace(path)
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-    mark_processed(state, ident, entry.get("updated_at"))
-    try:
-        prune_entries(state)
-    except OSError:
-        pass
-    return created
+    return record_entries(state, [entry]) > 0
 
 
 def list_entries(state) -> list[dict]:

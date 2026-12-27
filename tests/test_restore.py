@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from workbuddy_mcp.errors import BridgeError
+from workbuddy_mcp.tasks import check_schema
 from .fixtures import BridgeCase
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -93,9 +94,9 @@ class RestoreTests(BridgeCase):
         real_apply = restore_script._apply_snapshot
         calls = []
 
-        def apply_then_fail(source, db_path):
+        def apply_then_fail(source, db_path, **kwargs):
             calls.append(Path(source).name)
-            real_apply(source, db_path)
+            real_apply(source, db_path, **kwargs)
             if len(calls) == 1:
                 raise RuntimeError("simulated post-restore verification failure")
 
@@ -156,6 +157,62 @@ class RestoreTests(BridgeCase):
 
     def test_workbuddy_processes_probe_returns_a_list(self):
         self.assertIsInstance(restore_script.workbuddy_processes(), list)
+
+    def test_restore_recovers_when_live_schema_is_incompatible(self):
+        self.tasks.create("已恢复", "OK", self.when)
+        name = self.snapshot_name()
+        self.db.execute("ALTER TABLE automations DROP COLUMN reasoning_effort")
+        self.assertEqual(self.count(self.tasks.db_path), 1)
+        with patch.object(restore_script, "workbuddy_processes", return_value=[]):
+            result = restore_script.restore(name, self.root, self.tasks.state, yes=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.count(self.tasks.db_path), 0)
+        with closing(sqlite3.connect(self.tasks.db_path.as_uri() + "?mode=ro", uri=True)) as db:
+            check_schema(db)
+        safety = self.tasks.state / "backups" / result["safety_backup"]
+        with closing(sqlite3.connect(safety.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM automations").fetchone()[0], 1)
+            self.assertEqual(db.execute("PRAGMA quick_check").fetchone()[0], "ok")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(automations)")}
+            self.assertNotIn("reasoning_effort", columns)
+
+    def test_restore_rollback_accepts_incompatible_safety_snapshot(self):
+        self.tasks.create("已恢复", "OK", self.when)
+        name = self.snapshot_name()
+        self.db.execute("ALTER TABLE automations DROP COLUMN reasoning_effort")
+        real_apply = restore_script._apply_snapshot
+        calls = []
+
+        def apply_then_fail(source, db_path, **kwargs):
+            calls.append(Path(source).name)
+            real_apply(source, db_path, **kwargs)
+            if len(calls) == 1:
+                raise RuntimeError("simulated post-restore verification failure")
+
+        with patch.object(restore_script, "workbuddy_processes", return_value=[]), \
+                patch.object(restore_script, "_apply_snapshot", side_effect=apply_then_fail):
+            with self.assertRaises(restore_script.RestoreError) as caught:
+                restore_script.restore(name, self.root, self.tasks.state, yes=True)
+        error = caught.exception
+        self.assertTrue(error.rolled_back)
+        self.assertIsNone(error.rollback_error)
+        self.assertEqual(calls, [name, error.safety_backup])
+        self.assertEqual(self.count(self.tasks.db_path), 1)
+        with closing(sqlite3.connect(self.tasks.db_path.as_uri() + "?mode=ro", uri=True)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(automations)")}
+        self.assertNotIn("reasoning_effort", columns)
+
+    def test_restore_still_refuses_incompatible_source_snapshot(self):
+        self.tasks.create("已恢复", "OK", self.when)
+        self.db.execute("ALTER TABLE automations DROP COLUMN reasoning_effort")
+        bad = self.tasks.state / "backups" / "before-9999999999998-badincompat.db"
+        with closing(sqlite3.connect(self.tasks.db_path)) as src, closing(sqlite3.connect(bad)) as dst:
+            src.backup(dst)
+        with patch.object(restore_script, "workbuddy_processes", return_value=[]):
+            with self.assertRaises(restore_script.RestoreError) as caught:
+                restore_script.restore(bad.name, self.root, self.tasks.state, yes=True)
+        self.assertEqual(caught.exception.phase, "validate")
+        self.assertEqual(self.count(self.tasks.db_path), 1)
 
 
 if __name__ == "__main__":

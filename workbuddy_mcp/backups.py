@@ -28,7 +28,8 @@ def backup_max_age_days():
     return days
 
 
-def snapshot(db, destination):
+def snapshot(db, destination, *, validate_schema=True):
+    """Copy db with sqlite backup; quick_check always, schema gate only when requested."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         with destination.open("xb"):
@@ -40,7 +41,8 @@ def snapshot(db, destination):
             db.backup(out)
             if out.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise BridgeError("BACKUP_FAILED", "备份校验失败")
-            check_schema(out)
+            if validate_schema:
+                check_schema(out)
     except BaseException:
         try:
             destination.unlink(missing_ok=True)

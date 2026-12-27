@@ -18,7 +18,7 @@ from .budget import daily_credit_limit, local_day_start_ms
 from .errors import BridgeError, BusyError, ReadOnlyError
 from .models import catalog, check_stored, current_defaults, resolve
 from .outbox import (OUTBOX_INITIAL_LOOKBACK_MS, ack_entries, list_entries, outbox_keep, read_marker,
-                     write_entry, write_marker)
+                     record_entries, write_entry, write_marker)
 from .schema import (AUTOMATION_INSERT_COLUMNS as AUTOMATION_INSERT_COLUMNS, DEPENDENCY_TABLES,
                      REQUIRED_COLUMNS as REQUIRED_COLUMNS, SCHEMA, VERIFIED_VERSIONS, VERSION,
                      check_schema, check_table_columns, column_affinity as column_affinity)
@@ -38,6 +38,7 @@ PAGE = 4000
 MAX_RUNS = 5
 MIN_PAGE = 400
 MAX_PAGE = 20000
+OUTBOX_PAGE_SIZE = 500
 TASK_TEXT_ERROR = "标题须为 1–80 个字符，提示词须为 1–8000 个字符，不能包含空字符"
 LIST_COLUMNS = """id,name,status,model_id,model_is_thinking,reasoning_effort,context_window,
                   schedule_type,scheduled_at,rrule,cwds,created_at,deleted_at,next_run_at"""
@@ -109,6 +110,18 @@ def prompt_excerpt(prompt, limit=200):
     """Single-line preview of a stored prompt for the confirmation message only."""
     text = " ".join((prompt or "").split())
     return text[:limit] + ("…" if len(text) > limit else "")
+
+
+FINGERPRINT_COLUMNS = ("id", "name", "prompt", "status", "schedule_type", "scheduled_at", "rrule", "cwds",
+                       "permission_mode", "push_to_wechat", "push_to_wecom_bot", "model_id",
+                       "model_is_thinking", "reasoning_effort", "context_window")
+
+
+def task_fingerprint(row):
+    """Stable digest of the task fields shown in a confirmation prompt; detects content drift."""
+    payload = [row[column] for column in FINGERPRINT_COLUMNS]
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def stale_run_minutes():
@@ -829,6 +842,7 @@ class Tasks:
                 raise BusyError("任务已在排队或运行中" if action == "run_once" else "任务排队或运行中，请稍后操作",
                                 details={"cause": "task_running"})
             preview: dict[str, Any] = dict(self.summary(row), noop=False,
+                                            fingerprint=task_fingerprint(row),
                                             prompt_preview=prompt_excerpt(row["prompt"]),
                                             prompt_chars=len(row["prompt"] or ""), budget=None)
             if action in ("enable", "run_once"):
@@ -894,7 +908,7 @@ class Tasks:
         return {"group_id": group_id, "tasks": tasks, "count": len(tasks),
                 "idempotent": all(task.get("idempotent", False) for task in tasks)}
 
-    def change(self, task_id, action, *, model=None):
+    def change(self, task_id, action, *, model=None, expected_fingerprint=None):
         if action not in ("enable", "pause", "delete", "configure"):
             raise BridgeError("INVALID_ARGUMENT", "不支持的操作")
         if action == "configure":
@@ -903,6 +917,13 @@ class Tasks:
             settings = resolve(self.profile, **model)
         with self.connect(True) as (db, uid):
             row = self.lookup(db, uid, task_id)
+            if expected_fingerprint is not None:
+                actual = task_fingerprint(row)
+                if actual != expected_fingerprint:
+                    raise BridgeError("TASK_CHANGED",
+                                      "任务内容在确认期间已变化，请重新读取任务并重新确认",
+                                      {"task_id": task_id, "expected_fingerprint": expected_fingerprint,
+                                       "actual_fingerprint": actual})
             running = db.execute("""SELECT 1 FROM automation_runtime_state WHERE automation_id=? AND running=1
                                     UNION SELECT 1 FROM automation_runs WHERE automation_id=?
                                     AND status IN ('QUEUED','IN_PROGRESS')""", (task_id, task_id)).fetchone()
@@ -971,10 +992,17 @@ class Tasks:
                        "AND deleted_at IS NULL", (*columns.values(), task_id, uid))
             return self.summary(self.lookup(db, uid, task_id))
 
-    def run_once(self, task_id):
+    def run_once(self, task_id, expected_fingerprint=None):
         """Ask WorkBuddy for one immediate run by making the task due now."""
         with self.connect(True) as (db, uid):
             row = self.lookup(db, uid, task_id)
+            if expected_fingerprint is not None:
+                actual = task_fingerprint(row)
+                if actual != expected_fingerprint:
+                    raise BridgeError("TASK_CHANGED",
+                                      "任务内容在确认期间已变化，请重新读取任务并重新确认",
+                                      {"task_id": task_id, "expected_fingerprint": expected_fingerprint,
+                                       "actual_fingerprint": actual})
             if row["status"] != "ACTIVE":
                 raise BridgeError("TASK_STATE", "立即执行需要任务处于 ACTIVE，请先 wb_enable")
             running = db.execute("""SELECT 1 FROM automation_runtime_state WHERE automation_id=? AND running=1
@@ -1106,7 +1134,10 @@ class Tasks:
             pass
 
     def outbox(self, ack=False):
-        """Scan terminal bridge runs updated since the watermark and list pending notifications."""
+        """Scan terminal bridge runs since the watermark, paging through all pages without loss.
+
+        The watermark advances only after every matching run was handled without a write failure.
+        """
         with self.connect() as (db, uid):
             scan_start = now_ms()
             rows = db.execute(f"SELECT {LIST_COLUMNS} FROM automations WHERE owner_user_id=? "
@@ -1114,29 +1145,51 @@ class Tasks:
             owned = {row["id"]: row for row in rows if self.owned(row)}
             marker = read_marker(self.state)
             watermark = scan_start - OUTBOX_INITIAL_LOOKBACK_MS if marker is None else marker
+            write_failed = False
+            page_size = OUTBOX_PAGE_SIZE
             if owned:
                 placeholders = ",".join("?" for _ in owned)
-                runs = db.execute(f"""SELECT automation_id,thread_id AS run_id,status,result_success,
-                                             failure_code,reason_code,created_at,updated_at
-                                      FROM automation_runs WHERE automation_id IN ({placeholders})
-                                      AND result_success IS NOT NULL
-                                      AND status NOT IN ('QUEUED','IN_PROGRESS')
-                                      AND COALESCE(updated_at,created_at) > ?
-                                      AND COALESCE(updated_at,created_at) <= ?
-                                      ORDER BY COALESCE(updated_at,created_at) ASC LIMIT 500""",
-                                  (*owned.keys(), watermark, scan_start)).fetchall()
-                for run in runs:
-                    task_row = owned[run["automation_id"]]
-                    metadata = self._outbox_metadata(task_row["id"], task_row["name"],
-                                                     dict(run), scan_start)
+                cursor_ts = None
+                cursor_id = None
+                while True:
+                    cursor_sql = ""
+                    cursor_params: tuple = ()
+                    if cursor_ts is not None:
+                        cursor_sql = (" AND (COALESCE(updated_at,created_at) > ? "
+                                      "OR (COALESCE(updated_at,created_at) = ? AND thread_id > ?))")
+                        cursor_params = (cursor_ts, cursor_ts, cursor_id)
+                    runs = db.execute(f"""SELECT automation_id,thread_id AS run_id,status,result_success,
+                                                 failure_code,reason_code,created_at,updated_at,
+                                                 COALESCE(updated_at,created_at) AS sort_ts
+                                          FROM automation_runs WHERE automation_id IN ({placeholders})
+                                          AND result_success IS NOT NULL
+                                          AND status NOT IN ('QUEUED','IN_PROGRESS')
+                                          AND COALESCE(updated_at,created_at) > ?
+                                          AND COALESCE(updated_at,created_at) <= ?
+                                          {cursor_sql}
+                                          ORDER BY sort_ts ASC, thread_id ASC LIMIT ?""",
+                                      (*owned.keys(), watermark, scan_start, *cursor_params,
+                                       page_size)).fetchall()
+                    if not runs:
+                        break
+                    batch = []
+                    for run in runs:
+                        task_row = owned[run["automation_id"]]
+                        batch.append(self._outbox_metadata(task_row["id"], task_row["name"],
+                                                           dict(run), scan_start))
                     try:
-                        write_entry(self.state, metadata)
+                        record_entries(self.state, batch)
                     except OSError:
-                        pass
-            try:
-                write_marker(self.state, scan_start)
-            except OSError:
-                pass
+                        write_failed = True
+                    if write_failed or len(runs) < page_size:
+                        break
+                    cursor_ts = runs[-1]["sort_ts"]
+                    cursor_id = runs[-1]["run_id"]
+            if not write_failed:
+                try:
+                    write_marker(self.state, scan_start)
+                except OSError:
+                    pass
         entries = list_entries(self.state)
         acked = 0
         if ack:

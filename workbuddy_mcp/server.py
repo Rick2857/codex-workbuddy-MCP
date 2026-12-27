@@ -331,7 +331,9 @@ def serve(tasks: Tasks):
         (the first scan looks back 24 hours). Each entry is metadata only: task_id, task_name,
         run_id, status, result_success, failure_code, reason_code, timestamps; no prompt or
         output text is stored. wb_wait records a finished run automatically. ack=true removes the
-        listed notifications after reading them. This is a local file outbox under the state
+        listed notifications after reading them. The scan pages through every matching run, and
+        the watermark advances only after all pages were processed without a notification-write
+        failure, so bursts larger than 500 runs are not truncated. This is a local file outbox under the state
         directory (newest WORKBUDDY_MCP_OUTBOX_KEEP entries, default 500, are kept): no network,
         no background process. Use wb_get(run_id=...) for the full text."""
         return cast(OutboxResult, tasks.outbox(ack))
@@ -410,15 +412,19 @@ def serve(tasks: Tasks):
             otherwise; pass confirmed=true only after the user explicitly approved the prompt
             and schedule. Returns USER_DECLINED when the user declines or cancels the
             confirmation prompt. An already ACTIVE task that passes revalidation is a no-op
-            and needs no confirmation."""
+            and needs no confirmation. If the task content changes between preflight and the
+            final write transaction, the call fails with TASK_CHANGED and nothing is enabled;
+            read the task and confirm again."""
             preview = tasks.preflight("enable", task_id)
             if preview.get("noop"):
-                return cast(TaskSummary, tasks.change(task_id, "enable"))
+                return cast(TaskSummary, tasks.change(task_id, "enable",
+                                                      expected_fingerprint=preview["fingerprint"]))
             await require_confirmation(
                 ctx, "wb_enable", task_id, confirmed,
                 confirmation_message("wb_enable", preview,
                                      "启用后 WorkBuddy 会按排期执行并可能消耗积分；请确认以上内容。"))
-            return cast(TaskSummary, tasks.change(task_id, "enable"))
+            return cast(TaskSummary, tasks.change(task_id, "enable",
+                                                  expected_fingerprint=preview["fingerprint"]))
 
         @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False,
                                              idempotentHint=True))
@@ -455,13 +461,16 @@ def serve(tasks: Tasks):
             via MCP elicitation when supported with task name, schedule and prompt excerpt;
             otherwise it fails with CONFIRMATION_REQUIRED. Pass confirmed=true only after the
             user explicitly approved the deletion. Returns USER_DECLINED when the user
-            declines or cancels the confirmation prompt."""
+            declines or cancels the confirmation prompt. If the task content changes between
+            preflight and the final write transaction, the call fails with TASK_CHANGED and
+            nothing is deleted."""
             preview = tasks.preflight("delete", task_id)
             await require_confirmation(
                 ctx, "wb_delete", task_id, confirmed,
                 confirmation_message("wb_delete", preview,
                                      "将软删除该桥接任务；历史记录与文件保留，但任务默认不再显示。"))
-            return cast(DeleteResult, tasks.change(task_id, "delete"))
+            return cast(DeleteResult, tasks.change(task_id, "delete",
+                                                   expected_fingerprint=preview["fingerprint"]))
 
         @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=False,
                                              idempotentHint=False))
@@ -477,13 +486,16 @@ def serve(tasks: Tasks):
             when supported (including task name, schedule, model and today's budget); otherwise
             it fails with CONFIRMATION_REQUIRED. Pass confirmed=true only after the user
             explicitly approved spending credits. Returns USER_DECLINED when the user
-            declines or cancels the confirmation prompt."""
+            declines or cancels the confirmation prompt. If the task content changes between
+            preflight and the final write transaction, the call fails with TASK_CHANGED and
+            nothing is triggered."""
             preview = tasks.preflight("run_once", task_id)
             await require_confirmation(
                 ctx, "wb_run_once", task_id, confirmed,
                 confirmation_message("wb_run_once", preview,
                                      "这会立即触发一次执行并消耗积分，排期规则不变。"))
-            return cast(RunOnceResult, tasks.run_once(task_id))
+            return cast(RunOnceResult, tasks.run_once(task_id,
+                                                      expected_fingerprint=preview["fingerprint"]))
 
     @mcp.resource("workbuddy://tasks", name="bridge-tasks", mime_type="application/json",
                   description="Bridge tasks as JSON, with the same page shape as wb_list.")

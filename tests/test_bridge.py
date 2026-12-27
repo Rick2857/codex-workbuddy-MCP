@@ -1208,6 +1208,37 @@ class BridgeTests(BridgeCase):
         self.assertEqual(caught.exception.code, "BUDGET_EXCEEDED")
         self.assertEqual(prompt_excerpt("a\nb", limit=2), "a …")
 
+    def test_fingerprint_detects_task_change_during_confirmation(self):
+        tid = self.tasks.create("指纹", "原始提示", self.when)["id"]
+        preview = self.tasks.preflight("enable", tid)
+        self.assertIsInstance(preview["fingerprint"], str)
+        self.assertEqual(self.tasks.preflight("enable", tid)["fingerprint"], preview["fingerprint"])
+        self.tasks.update(tid, prompt="确认期间被改")
+        with self.assertRaises(BridgeError) as caught:
+            self.tasks.change(tid, "enable", expected_fingerprint=preview["fingerprint"])
+        self.assertEqual(caught.exception.code, "TASK_CHANGED")
+        self.assertEqual(caught.exception.details["task_id"], tid)
+        self.assertEqual(self.tasks.get(tid)["status"], "PAUSED")
+        fresh = self.tasks.preflight("enable", tid)
+        self.assertNotEqual(fresh["fingerprint"], preview["fingerprint"])
+        self.assertEqual(self.tasks.change(tid, "enable", expected_fingerprint=fresh["fingerprint"])["status"],
+                         "ACTIVE")
+        once_preview = self.tasks.preflight("run_once", tid)
+        self.db.execute("UPDATE automations SET reasoning_effort='high' WHERE id=?", (tid,))
+        with self.assertRaises(BridgeError) as caught:
+            self.tasks.run_once(tid, expected_fingerprint=once_preview["fingerprint"])
+        self.assertEqual(caught.exception.code, "TASK_CHANGED")
+        once_preview2 = self.tasks.preflight("run_once", tid)
+        self.assertEqual(self.tasks.run_once(tid, expected_fingerprint=once_preview2["fingerprint"])["status"],
+                         "ACTIVE")
+        self.tasks.change(tid, "pause")
+        delete_preview = self.tasks.preflight("delete", tid)
+        self.db.execute("UPDATE automations SET prompt='又变了' WHERE id=?", (tid,))
+        with self.assertRaises(BridgeError) as caught:
+            self.tasks.change(tid, "delete", expected_fingerprint=delete_preview["fingerprint"])
+        self.assertEqual(caught.exception.code, "TASK_CHANGED")
+        self.assertEqual(self.tasks.get(tid)["status"], "PAUSED")
+
     def test_profile_state_and_default_model_env_overrides(self):
         env = dict(os.environ)
         env.update({"WORKBUDDY_MCP_PROFILE": str(self.root / "profile-from-env"),
@@ -1362,6 +1393,39 @@ class BridgeTests(BridgeCase):
         self.assertEqual([entry["run_id"] for entry in entries], ["r2", "r3"])
         with patch.dict(os.environ, {"WORKBUDDY_MCP_OUTBOX_KEEP": "bad"}):
             self.assertEqual(self.tasks.doctor()["storage"]["outbox_keep"], 500)
+
+    def test_outbox_pages_beyond_page_size_without_losing_notifications(self):
+        tid = self.tasks.create("批量", "OK", self.when)["id"]
+        base = int(time.time() * 1000) - 60_000
+        with patch("workbuddy_mcp.tasks.OUTBOX_PAGE_SIZE", 50), \
+                patch.dict(os.environ, {"WORKBUDDY_MCP_OUTBOX_KEEP": "100"}):
+            self.db.executemany("""INSERT INTO automation_runs
+                (thread_id,automation_id,status,result_success,created_at,updated_at)
+                VALUES(?,?,'ACCEPTED',1,?,?)""",
+                                [(f"bulk-{index:04d}", tid, base + index, base + index)
+                                 for index in range(55)])
+            first = self.tasks.outbox()
+            second = self.tasks.outbox()
+        self.assertEqual(first["count"], 55)
+        self.assertEqual(second["count"], 55)
+        ids = {entry["run_id"] for entry in first["entries"]}
+        self.assertEqual(len(ids), 55)
+        self.assertIn("bulk-0054", ids)
+        self.assertIn("bulk-0050", ids)
+        self.assertIn("bulk-0000", ids)
+
+    def test_outbox_write_failure_does_not_advance_watermark(self):
+        tid = self.tasks.create("重试", "OK", self.when)["id"]
+        now = int(time.time() * 1000)
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,result_success,created_at,updated_at)
+            VALUES('retry-run',?,'ACCEPTED',1,?,?)""", (tid, now, now))
+        with patch("workbuddy_mcp.tasks.record_entries", side_effect=OSError("disk full")):
+            failed = self.tasks.outbox()
+        self.assertEqual(failed["count"], 0)
+        self.assertIsNone(read_marker(self.tasks.state))
+        retried = self.tasks.outbox()
+        self.assertEqual([entry["run_id"] for entry in retried["entries"]], ["retry-run"])
 
     def test_acp_probe_never_returns_secret_values(self):
         from workbuddy_mcp.acp import probe
