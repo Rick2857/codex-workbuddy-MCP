@@ -30,19 +30,30 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def audit_max_bytes() -> int | None:
-    """Rotate audit.jsonl above this size; "0"/off/none disables rotation; bad values use default."""
+def audit_max_bytes_setting() -> tuple[int | None, str | None]:
+    """Effective rotation size and optional INVALID_CONFIGURATION reason (bad values use default)."""
     raw = os.environ.get(ENV_MAX_BYTES)
     if raw is None or not raw.strip():
-        return DEFAULT_MAX_BYTES
+        return DEFAULT_MAX_BYTES, None
     value = raw.strip().lower()
     if value in ("0", "off", "none", "unlimited"):
-        return None
+        return None, None
     try:
         size = int(value)
     except ValueError:
-        return DEFAULT_MAX_BYTES
-    return size if size > 0 else DEFAULT_MAX_BYTES
+        return DEFAULT_MAX_BYTES, "INVALID_CONFIGURATION"
+    if size <= 0:
+        return DEFAULT_MAX_BYTES, "INVALID_CONFIGURATION"
+    return size, None
+
+
+def audit_max_bytes() -> int | None:
+    """Rotate audit.jsonl above this size; "0"/off/none disables rotation; bad values use default."""
+    return audit_max_bytes_setting()[0]
+
+
+def audit_max_bytes_reason() -> str | None:
+    return audit_max_bytes_setting()[1]
 
 
 def rotate_audit(path: Path) -> None:

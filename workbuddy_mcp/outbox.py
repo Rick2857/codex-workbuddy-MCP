@@ -2,13 +2,17 @@
 import hashlib
 import json
 import os
+import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 OUTBOX_INITIAL_LOOKBACK_MS = 24 * 3600 * 1000
 ENV_OUTBOX_KEEP = "WORKBUDDY_MCP_OUTBOX_KEEP"
 DEFAULT_OUTBOX_KEEP = 500
 PROCESSED_KEEP = 2000
+OUTBOX_LOCK_TIMEOUT_SECONDS = 10.0
+OUTBOX_LOCK_STALE_SECONDS = 30.0
 
 
 def outbox_dir(state) -> Path:
@@ -19,15 +23,68 @@ def marker_path(state) -> Path:
     return Path(state) / "outbox-state.json"
 
 
-def outbox_keep() -> int:
+def lock_path(state) -> Path:
+    return Path(state) / "outbox-state.lock"
+
+
+@contextmanager
+def state_lock(state):
+    """Serialize outbox-state.json read-modify-write across processes with a lock file."""
+    path = lock_path(state)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + OUTBOX_LOCK_TIMEOUT_SECONDS
+    fd = None
+    while fd is None:
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                age = time.time() - path.stat().st_mtime
+            except OSError:
+                age = 0.0
+            if age > OUTBOX_LOCK_STALE_SECONDS:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= deadline:
+                raise OSError("outbox state lock timeout")
+            time.sleep(0.02)
+    try:
+        os.write(fd, str(os.getpid()).encode("ascii"))
+        yield
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def outbox_keep_setting() -> tuple[int, str | None]:
+    """Effective retention count and optional INVALID_CONFIGURATION reason (bad values use default)."""
     raw = os.environ.get(ENV_OUTBOX_KEEP)
     if raw is None or not raw.strip():
-        return DEFAULT_OUTBOX_KEEP
+        return DEFAULT_OUTBOX_KEEP, None
     try:
         value = int(raw.strip())
     except ValueError:
-        return DEFAULT_OUTBOX_KEEP
-    return value if value > 0 else DEFAULT_OUTBOX_KEEP
+        return DEFAULT_OUTBOX_KEEP, "INVALID_CONFIGURATION"
+    if value <= 0:
+        return DEFAULT_OUTBOX_KEEP, "INVALID_CONFIGURATION"
+    return value, None
+
+
+def outbox_keep() -> int:
+    return outbox_keep_setting()[0]
+
+
+def outbox_keep_reason() -> str | None:
+    return outbox_keep_setting()[1]
 
 
 def _ident(task_id, run_id) -> str:
@@ -73,12 +130,13 @@ def _write_state(state, data: dict) -> None:
 
 
 def mark_processed(state, ident: str, updated_at) -> None:
-    data = read_state(state)
-    data["processed"][ident] = int(updated_at or 0)
-    if len(data["processed"]) > PROCESSED_KEEP:
-        ordered = sorted(data["processed"].items(), key=lambda item: (item[1], item[0]), reverse=True)
-        data["processed"] = dict(ordered[:PROCESSED_KEEP])
-    _write_state(state, data)
+    with state_lock(state):
+        data = read_state(state)
+        data["processed"][ident] = int(updated_at or 0)
+        if len(data["processed"]) > PROCESSED_KEEP:
+            ordered = sorted(data["processed"].items(), key=lambda item: (item[1], item[0]), reverse=True)
+            data["processed"] = dict(ordered[:PROCESSED_KEEP])
+        _write_state(state, data)
 
 
 def record_entries(state, entries: list[dict]) -> int:
@@ -90,38 +148,39 @@ def record_entries(state, entries: list[dict]) -> int:
     """
     directory = outbox_dir(state)
     directory.mkdir(parents=True, exist_ok=True)
-    data = read_state(state)
-    created = 0
-    changed = False
-    for entry in entries:
-        ident = _ident(entry["task_id"], entry["run_id"])
-        if ident in data["processed"]:
-            continue
-        path = directory / f"{ident}.json"
-        if not path.exists():
-            record = {"id": ident, **entry}
-            tmp = directory / f".{ident}.{uuid.uuid4().hex[:8]}.tmp"
-            try:
-                tmp.write_text(json.dumps(record, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-                tmp.replace(path)
-            finally:
+    with state_lock(state):
+        data = read_state(state)
+        created = 0
+        changed = False
+        for entry in entries:
+            ident = _ident(entry["task_id"], entry["run_id"])
+            if ident in data["processed"]:
+                continue
+            path = directory / f"{ident}.json"
+            if not path.exists():
+                record = {"id": ident, **entry}
+                tmp = directory / f".{ident}.{uuid.uuid4().hex[:8]}.tmp"
                 try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            created += 1
-        data["processed"][ident] = int(entry.get("updated_at") or 0)
-        changed = True
-    if changed:
-        if len(data["processed"]) > PROCESSED_KEEP:
-            ordered = sorted(data["processed"].items(), key=lambda item: (item[1], item[0]), reverse=True)
-            data["processed"] = dict(ordered[:PROCESSED_KEEP])
-        _write_state(state, data)
-    try:
-        prune_entries(state)
-    except OSError:
-        pass
-    return created
+                    tmp.write_text(json.dumps(record, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+                    tmp.replace(path)
+                finally:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                created += 1
+            data["processed"][ident] = int(entry.get("updated_at") or 0)
+            changed = True
+        if changed:
+            if len(data["processed"]) > PROCESSED_KEEP:
+                ordered = sorted(data["processed"].items(), key=lambda item: (item[1], item[0]), reverse=True)
+                data["processed"] = dict(ordered[:PROCESSED_KEEP])
+            _write_state(state, data)
+        try:
+            prune_entries(state)
+        except OSError:
+            pass
+        return created
 
 
 def write_entry(state, entry: dict) -> bool:
@@ -181,8 +240,9 @@ def read_marker(state) -> int | None:
 
 
 def write_marker(state, watermark_ms: int) -> None:
-    """Advance the watermark monotonically; slower concurrent scanners cannot move it back."""
-    data = read_state(state)
-    current = data["watermark_ms"]
-    data["watermark_ms"] = int(watermark_ms) if current is None else max(current, int(watermark_ms))
-    _write_state(state, data)
+    """Advance the watermark monotonically under the cross-process state lock."""
+    with state_lock(state):
+        data = read_state(state)
+        current = data["watermark_ms"]
+        data["watermark_ms"] = int(watermark_ms) if current is None else max(current, int(watermark_ms))
+        _write_state(state, data)

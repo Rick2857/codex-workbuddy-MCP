@@ -38,8 +38,11 @@ What this project assumes and what it will not protect against:
   `outbox-state.json` (completion metadata only: task ID/name, run ID, status,
   success/failure codes and timestamps; newest `WORKBUDDY_MCP_OUTBOX_KEEP` entries,
   default 500; `outbox-state.json` also keeps hashed `task_id/run_id` fingerprints with
-  last-updated timestamps, newest 2000, to avoid duplicate notifications). Audit can be
-  disabled with `WORKBUDDY_MCP_AUDIT=false`.
+  last-updated timestamps, newest 2000, to avoid duplicate notifications). A short-lived
+  `outbox-state.lock` file serializes state updates across processes (stale locks older
+  than 30 seconds are cleared). `groups/<group_id>.json` stores the time set and repeat
+  rule bound to a `wb_create_times` group (no prompt text). Audit can be disabled with
+  `WORKBUDDY_MCP_AUDIT=false`.
   `scripts/restore.py` validates a snapshot and saves a `before-restore-*.db` safety
   snapshot before overwriting the live database; on a restore/verification failure it
   automatically writes that safety snapshot back (both the safety snapshot and rollback

@@ -38,6 +38,7 @@ class RunInfo(_Model):
     evidence: str | None = None
     evidence_chars: int | None = None
     evidence_truncated: bool = False
+    next_evidence_offset: int | None = None
     runtime: RuntimeInfo | None = None
     parse_errors: list[str] | None = None
     stale: bool = False
@@ -228,9 +229,11 @@ class StorageCheck(_Model):
     audit_bytes: int = 0
     audit_rotated_files: int = 0
     audit_max_bytes: int | None = None
+    audit_max_bytes_reason: str | None = None
     outbox_count: int = 0
     outbox_bytes: int = 0
     outbox_keep: int = 0
+    outbox_keep_reason: str | None = None
 
 
 class OutboxEntry(_Model):

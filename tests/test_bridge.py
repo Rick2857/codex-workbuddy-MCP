@@ -143,6 +143,23 @@ class BridgeTests(BridgeCase):
                 self.tasks.create_times("坏", "OK", bad_times, repeat=bad_repeat, group_id=group)
             self.assertIn(caught.exception.code, ("INVALID_ARGUMENT", "INVALID_SCHEDULE"))
 
+    def test_create_times_group_id_binds_times_and_repeat(self):
+        group = "00000000-0000-4000-8000-0000000000ab"
+        created = self.tasks.create_times("绑定", "OK", ["09:00", "18:00"], repeat="daily", group_id=group)
+        self.assertEqual(created["count"], 2)
+        with self.assertRaises(BridgeError) as caught:
+            self.tasks.create_times("绑定", "OK", ["09:00"], repeat="daily", group_id=group)
+        self.assertEqual(caught.exception.code, "INVALID_ARGUMENT")
+        self.assertEqual(caught.exception.details["existing_times"], ["09:00", "18:00"])
+        with self.assertRaises(BridgeError) as caught:
+            self.tasks.create_times("绑定", "OK", ["09:00", "18:00"], repeat="weekdays", group_id=group)
+        self.assertEqual(caught.exception.code, "INVALID_ARGUMENT")
+        self.assertEqual(self.tasks.list()["count"], 2)
+        again = self.tasks.create_times("绑定", "OK", ["18:00", "09:00"], repeat="daily", group_id=group)
+        self.assertTrue(again["idempotent"])
+        self.assertEqual(self.tasks.list()["count"], 2)
+        self.assertTrue((self.tasks.state / "groups" / f"{group}.json").is_file())
+
     def test_malformed_schedule_time_is_structured(self):
         for when in ("not-a-date", "2026-13-40T99:99:99Z", "", "09:00"):
             with self.subTest(when=when):
@@ -941,6 +958,33 @@ class BridgeTests(BridgeCase):
         self.assertEqual(waited["run"]["result_success"], 0)
         self.assertEqual(waited["run"]["failure_code"], "INTERRUPTED")
 
+    def test_evidence_pages_can_be_continued_by_offset(self):
+        tid = self.tasks.create("证据", "OK", self.when)["id"]
+        evidence = "证" * 1000
+        self.db.execute("""INSERT INTO automation_runs
+            (thread_id,automation_id,status,runs_json,result_success,created_at,updated_at)
+            VALUES('evidence-run',?,'ACCEPTED',?,1,1,2)""",
+                        (tid, json.dumps([{"output": "OK", "resultEvidence": evidence}])))
+        first = self.tasks.get(tid, run_id="evidence-run", page_size=400)["runs"][0]
+        self.assertEqual(len(first["evidence"]), 400)
+        self.assertTrue(first["evidence_truncated"])
+        self.assertEqual(first["evidence_chars"], 1000)
+        self.assertEqual(first["next_evidence_offset"], 400)
+        second = self.tasks.get(tid, run_id="evidence-run", page_size=400,
+                                evidence_offset=first["next_evidence_offset"])["runs"][0]
+        self.assertEqual(second["next_evidence_offset"], 800)
+        third = self.tasks.get(tid, run_id="evidence-run", page_size=400,
+                               evidence_offset=second["next_evidence_offset"])["runs"][0]
+        self.assertIsNone(third["next_evidence_offset"])
+        self.assertFalse(third["evidence_truncated"])
+        self.assertEqual(first["evidence"] + second["evidence"] + third["evidence"], evidence)
+        for kwargs in ({"evidence_offset": 400},
+                       {"evidence_offset": 400, "run_id": "evidence-run", "include_evidence": False},
+                       {"evidence_offset": -1, "run_id": "evidence-run"}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(BridgeError) as caught:
+                self.tasks.get(tid, **kwargs)
+            self.assertEqual(caught.exception.code, "INVALID_ARGUMENT")
+
     def test_wait_trigger_time_and_cancel_event(self):
         tid = self.tasks.create("等待因果", "OK", self.when)["id"]
         self.tasks.change(tid, "enable")
@@ -1381,6 +1425,11 @@ class BridgeTests(BridgeCase):
             disabled = self.tasks.doctor()
         self.assertFalse(disabled["storage"]["audit_enabled"])
         self.assertIsNone(disabled["storage"]["audit_max_bytes"])
+        self.assertIsNone(disabled["storage"]["audit_max_bytes_reason"])
+        with patch.dict(os.environ, {"WORKBUDDY_MCP_AUDIT_MAX_BYTES": "bad"}):
+            bad = self.tasks.doctor()["storage"]
+        self.assertEqual(bad["audit_max_bytes"], 2_000_000)
+        self.assertEqual(bad["audit_max_bytes_reason"], "INVALID_CONFIGURATION")
 
     def test_outbox_retention_limit(self):
         state = self.tasks.state
@@ -1392,7 +1441,9 @@ class BridgeTests(BridgeCase):
             entries = outbox_entries(state)
         self.assertEqual([entry["run_id"] for entry in entries], ["r2", "r3"])
         with patch.dict(os.environ, {"WORKBUDDY_MCP_OUTBOX_KEEP": "bad"}):
-            self.assertEqual(self.tasks.doctor()["storage"]["outbox_keep"], 500)
+            bad_storage = self.tasks.doctor()["storage"]
+        self.assertEqual(bad_storage["outbox_keep"], 500)
+        self.assertEqual(bad_storage["outbox_keep_reason"], "INVALID_CONFIGURATION")
 
     def test_outbox_pages_beyond_page_size_without_losing_notifications(self):
         tid = self.tasks.create("批量", "OK", self.when)["id"]
@@ -1426,6 +1477,31 @@ class BridgeTests(BridgeCase):
         self.assertIsNone(read_marker(self.tasks.state))
         retried = self.tasks.outbox()
         self.assertEqual([entry["run_id"] for entry in retried["entries"]], ["retry-run"])
+
+    def test_outbox_state_lock_preserves_concurrent_updates(self):
+        state = self.tasks.state
+        errors = []
+        barrier = threading.Barrier(8)
+
+        def worker(index):
+            try:
+                barrier.wait(timeout=5)
+                write_outbox_entry(state, {"task_id": "t", "task_name": "n", "run_id": f"c{index}",
+                                           "status": "ACCEPTED", "result_success": 1,
+                                           "detected_at_ms": 2000 + index, "updated_at": 3000 + index})
+            except Exception as exc:  # pragma: no cover - assertion helper
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+        self.assertEqual(errors, [])
+        from workbuddy_mcp.outbox import read_state
+        self.assertEqual(len(read_state(state)["processed"]), 8)
+        self.assertEqual(len(outbox_entries(state)), 8)
+        self.assertFalse((state / "outbox-state.lock").exists())
 
     def test_acp_probe_never_returns_secret_values(self):
         from workbuddy_mcp.acp import probe

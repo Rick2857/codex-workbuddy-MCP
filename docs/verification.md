@@ -46,6 +46,8 @@ uv build
 
 2026-12-27 第三轮 P1 修复新增测试覆盖：确认指纹漂移（单元：enable/run_once/delete 在预检后修改字段均返回 `TASK_CHANGED`；stdio：elicitation 回调期间修改 prompt 后启用被拒，任务保持 PAUSED/内容已变为被替换值）；`restore.py` 在当前 live schema 不兼容时仍能拍安全快照并恢复兼容源快照、回滚到不兼容安全快照仅走 quick_check、不兼容的源快照仍被 validate 阶段拒绝；发件箱跨页扫描（测试把 `OUTBOX_PAGE_SIZE` 缩为 50、造 55 条候选）全部通知无遗漏、`record_entries` 批量落盘加速、通知写入失败时水位不推进且下次扫描重试。这轮共 100 个测试通过。
 
+2026-12-27 第三轮 P2 新增测试覆盖：发件箱跨进程锁文件 `outbox-state.lock` 下 8 个并发线程写不同通知，最终 8 条文件与 8 个 processed 指纹全部保留、锁文件清理（`test_outbox_state_lock_preserves_concurrent_updates`）；`group_id` 绑定完整时间集合与重复规则（子集/不同规则复用被 `INVALID_ARGUMENT` 拒绝，反序同集合仍幂等，生成 `groups/<id>.json`）；`audit_max_bytes_reason`/`outbox_keep_reason` 非法值回退默认并报 `INVALID_CONFIGURATION`；`evidence` 按 400 字符页偏移续读（1000 字符三段拼接等于原文，缺少 `run_id`/关闭证据/负偏移均返回 `INVALID_ARGUMENT`）。这轮共 103 个测试通过。
+
 若需验证原版表结构，可把当前终端的 `WB_TEST_SCHEMA_DB` 指向已完成的、静态的 5.12.5 或 5.13.4 数据库备份，再运行同一组测试。测试以只读方式打开备份，保留生产哈希校验，只复制三张任务表的定义。不要指定运行中的数据库。测试后移除该环境变量。若表结构不匹配，先看 `wb_doctor` 或 `schema_diff.py` 给出的原因再调查。
 
 ## 可选的本机验证

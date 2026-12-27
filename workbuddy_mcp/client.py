@@ -86,6 +86,7 @@ async def run():
     get.add_argument("--include-output", action=argparse.BooleanOptionalAction, default=False)
     get.add_argument("--page-size", type=int, default=4000)
     get.add_argument("--include-evidence", action=argparse.BooleanOptionalAction, default=True)
+    get.add_argument("--evidence-offset", type=int, default=0)
     get.add_argument("--runs-cursor", help="previous next_runs_cursor to read older runs")
     get.add_argument("--include-deleted", action=argparse.BooleanOptionalAction, default=False)
     for action in ("enable", "pause", "delete"):

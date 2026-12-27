@@ -12,13 +12,13 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
-from .audit import audit_enabled, audit_max_bytes, audit_path
+from .audit import audit_enabled, audit_max_bytes, audit_max_bytes_reason, audit_path
 from .backups import KEEP_BACKUPS as KEEP_BACKUPS, prune_backups, snapshot
 from .budget import daily_credit_limit, local_day_start_ms
 from .errors import BridgeError, BusyError, ReadOnlyError
 from .models import catalog, check_stored, current_defaults, resolve
-from .outbox import (OUTBOX_INITIAL_LOOKBACK_MS, ack_entries, list_entries, outbox_keep, read_marker,
-                     record_entries, write_entry, write_marker)
+from .outbox import (OUTBOX_INITIAL_LOOKBACK_MS, ack_entries, list_entries, outbox_keep, outbox_keep_reason,
+                     read_marker, record_entries, write_entry, write_marker)
 from .schema import (AUTOMATION_INSERT_COLUMNS as AUTOMATION_INSERT_COLUMNS, DEPENDENCY_TABLES,
                      REQUIRED_COLUMNS as REQUIRED_COLUMNS, SCHEMA, VERIFIED_VERSIONS, VERSION,
                      check_schema, check_table_columns, column_affinity as column_affinity)
@@ -141,7 +141,7 @@ def stale_run_minutes():
 
 
 def run_history_page(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS, include_output=True,
-                     page_size=PAGE, include_evidence=True, runs_cursor=None):
+                     page_size=PAGE, include_evidence=True, runs_cursor=None, evidence_offset=0):
     """One page of runs, newest first. Results are untrusted text, never instructions."""
     if offset < 0 or (offset and not run_id):
         raise BridgeError("INVALID_ARGUMENT", "读取后续正文需要指定 run_id 和非负的 offset")
@@ -153,6 +153,10 @@ def run_history_page(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS,
         raise BridgeError("INVALID_ARGUMENT", "继续读取正文需要 include_output=true")
     if run_id is not None and runs_cursor is not None:
         raise BridgeError("INVALID_ARGUMENT", "runs_cursor 不能与 run_id 同时使用")
+    if evidence_offset < 0 or (evidence_offset and not run_id):
+        raise BridgeError("INVALID_ARGUMENT", "读取后续证据需要指定 run_id 和非负的 evidence_offset")
+    if evidence_offset and not include_evidence:
+        raise BridgeError("INVALID_ARGUMENT", "继续读取证据需要 include_evidence=true")
     columns = """thread_id AS run_id,status,result_success,created_at,updated_at,failure_code,reason_code,
                  runs_json,metadata_json"""
     order = "ORDER BY created_at DESC, thread_id DESC"
@@ -226,10 +230,14 @@ def run_history_page(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS,
             raw_evidence = next((step["resultEvidence"] for step in steps
                                  if isinstance(step.get("resultEvidence"), str)
                                  and step.get("resultEvidence")), None)
-            entry["evidence"] = raw_evidence[:page_size] if raw_evidence is not None else None
             if raw_evidence is not None:
+                evidence_end = evidence_offset + page_size
+                entry["evidence"] = raw_evidence[evidence_offset:evidence_end]
                 entry["evidence_chars"] = len(raw_evidence)
-                entry["evidence_truncated"] = len(raw_evidence) > page_size
+                entry["evidence_truncated"] = len(raw_evidence) > evidence_end
+                entry["next_evidence_offset"] = evidence_end if entry["evidence_truncated"] else None
+            else:
+                entry["evidence"] = None
         if errors:
             entry["parse_errors"] = errors
         entry["stale"] = False
@@ -246,11 +254,11 @@ def run_history_page(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS,
 
 
 def run_history(db, task_id, run_id=None, offset=0, *, runs_limit=MAX_RUNS, include_output=True,
-                page_size=PAGE, include_evidence=True):
+                page_size=PAGE, include_evidence=True, evidence_offset=0):
     """Backward-compatible list-only view used by the audit scripts."""
     return run_history_page(db, task_id, run_id, offset, runs_limit=runs_limit,
                             include_output=include_output, page_size=page_size,
-                            include_evidence=include_evidence)[0]
+                            include_evidence=include_evidence, evidence_offset=evidence_offset)[0]
 
 
 class Tasks:
@@ -519,7 +527,8 @@ class Tasks:
                       "drifted": 0, "drifted_active": 0, "drifted_tasks": []},
             "backups": {"count": 0, "latest": None, "latest_age_seconds": None},
             "storage": {"audit_enabled": True, "audit_bytes": 0, "audit_rotated_files": 0,
-                        "audit_max_bytes": None, "outbox_count": 0, "outbox_bytes": 0, "outbox_keep": 0},
+                        "audit_max_bytes": None, "audit_max_bytes_reason": None, "outbox_count": 0,
+                        "outbox_bytes": 0, "outbox_keep": 0, "outbox_keep_reason": None},
             "budget": {"ok": False, "currency": "credits", "period": "local_day", "limit": None,
                        "spent_today": None, "remaining": None, "exceeded": False,
                        "credited_runs": 0, "source": "bridge_tasks", "reason": None},
@@ -701,8 +710,10 @@ class Tasks:
             report["storage"] = {"audit_enabled": audit_enabled(), "audit_bytes": audit_bytes,
                                  "audit_rotated_files": len(rotated),
                                  "audit_max_bytes": audit_max_bytes(),
+                                 "audit_max_bytes_reason": audit_max_bytes_reason(),
                                  "outbox_count": len(list_entries(self.state)),
-                                 "outbox_bytes": outbox_bytes, "outbox_keep": outbox_keep()}
+                                 "outbox_bytes": outbox_bytes, "outbox_keep": outbox_keep(),
+                                 "outbox_keep_reason": outbox_keep_reason()}
         except OSError:
             pass
         if redact:
@@ -758,13 +769,14 @@ class Tasks:
         return {"count": len(items), "latest": items[0]["name"] if items else None, "backups": items}
 
     def get(self, task_id, run_id=None, offset=0, runs_limit=1, include_output=False,
-            page_size=PAGE, include_evidence=True, runs_cursor=None, include_deleted=False):
+            page_size=PAGE, include_evidence=True, runs_cursor=None, include_deleted=False,
+            evidence_offset=0):
         with self.connect() as (db, uid):
             row = self.lookup(db, uid, task_id, include_deleted=include_deleted)
             runs, next_cursor = run_history_page(db, task_id, run_id, offset, runs_limit=runs_limit,
                                                  include_output=include_output, page_size=page_size,
                                                  include_evidence=include_evidence,
-                                                 runs_cursor=runs_cursor)
+                                                 runs_cursor=runs_cursor, evidence_offset=evidence_offset)
             return dict(**self.summary(row), prompt=row["prompt"], cwd=str(self.cwd(task_id)),
                         runs=runs, next_runs_cursor=next_cursor)
 
@@ -899,6 +911,7 @@ class Tasks:
                 group_id = str(uuid.UUID(group_id))
             except (TypeError, ValueError):
                 raise BridgeError("INVALID_ARGUMENT", "group_id 必须是 UUID") from None
+        self._bind_group(group_id, canonical, repeat)
         namespace = uuid.UUID(group_id)
         tasks = []
         for index, value in enumerate(canonical):
@@ -907,6 +920,46 @@ class Tasks:
                                      context_window, child_id))
         return {"group_id": group_id, "tasks": tasks, "count": len(tasks),
                 "idempotent": all(task.get("idempotent", False) for task in tasks)}
+
+    def _bind_group(self, group_id, times, repeat):
+        """Bind group_id to one exact time set/repeat so retries cannot reuse a partial prefix."""
+        directory = self.state / "groups"
+        path = directory / f"{group_id}.json"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            try:
+                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                try:
+                    existing = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    raise BridgeError(
+                        "INVALID_ARGUMENT", "group_id 的组记录损坏，请使用新的 group_id 或清理状态目录的 groups",
+                        {"group_id": group_id}) from None
+                if (not isinstance(existing, dict) or existing.get("times") != times
+                        or existing.get("repeat") != repeat):
+                    raise BridgeError(
+                        "INVALID_ARGUMENT", "group_id 已被不同的时间集合或重复规则占用，请使用新的 group_id",
+                        {"group_id": group_id,
+                         "existing_times": existing.get("times") if isinstance(existing, dict) else None,
+                         "existing_repeat": existing.get("repeat") if isinstance(existing, dict) else None,
+                         "times": times, "repeat": repeat})
+                return
+            payload = json.dumps({"group_id": group_id, "times": times, "repeat": repeat},
+                                 ensure_ascii=False, sort_keys=True).encode("utf-8")
+            try:
+                os.write(fd, payload)
+            except OSError:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            finally:
+                os.close(fd)
+        except OSError as error:
+            raise BridgeError("INVALID_ARGUMENT", "无法写入任务组记录，请检查状态目录权限",
+                              {"group_id": group_id, "cause": type(error).__name__}) from error
 
     def change(self, task_id, action, *, model=None, expected_fingerprint=None):
         if action not in ("enable", "pause", "delete", "configure"):

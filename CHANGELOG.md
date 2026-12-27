@@ -8,6 +8,22 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- Cross-process lock file `outbox-state.lock` serializes all reads-modify-writes of
+  `outbox-state.json` (10 s acquisition timeout, stale locks older than 30 s cleared);
+  concurrent outbox scans/writers no longer lose processed fingerprints or move the
+  watermark backwards, so the earlier "best-effort concurrency" caveat is replaced with
+  a real lock-backed guarantee (covered by a concurrent threads test).
+- `group_id` binding for `wb_create_times`: `groups/<group_id>.json` stores the exact
+  sorted time set and repeat rule. Retrying the same set (any order) stays idempotent;
+  reusing the UUID with a subset or a different repeat rule is rejected with
+  `INVALID_ARGUMENT` instead of silently returning a prefix. The state directory adds
+  `groups/` (metadata only).
+- `wb_get(..., evidence_offset=...)` / CLI `get --evidence-offset`: run evidence can now
+  be paged like output. `RunInfo.next_evidence_offset` is returned when more evidence
+  remains; continuation requires fixed `task_id`/`run_id` and `include_evidence=true`.
+- `wb_doctor.storage` adds `audit_max_bytes_reason` and `outbox_keep_reason`; invalid
+  `WORKBUDDY_MCP_AUDIT_MAX_BYTES`/`WORKBUDDY_MCP_OUTBOX_KEEP` values still fall back to
+  defaults but are reported as `INVALID_CONFIGURATION`.
 - Confirmation fingerprint binding: `preflight()` returns a task content fingerprint
   (SHA-256 over id/name/prompt/status/schedule/cwd/permission/push/model fields);
   `wb_enable`, `wb_run_once` and `wb_delete` pass it into the final write transaction,
@@ -98,6 +114,12 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- `wb_pause_all` documentation states that it intentionally requires no confirmation:
+  it only pauses bridge-owned tasks (safe direction), is reversible via confirmation-gated
+  `wb_enable`, and serves as the emergency-stop path for budgets.
+- README/SECURITY describe the outbox state lock and the `groups/` directory; the
+  earlier note about unlocked concurrent outbox read-modify-write is replaced by the
+  lock-backed behavior.
 - Invalid default model env handling: `wb_models` now still returns the model catalog
   with `bridge_defaults=null` and `bridge_defaults_error` instead of failing as a whole;
   `resolve()` only consults defaults for fields the caller omitted, so a fully explicit
